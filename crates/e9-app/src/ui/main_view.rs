@@ -566,12 +566,71 @@ fn render_overview(
                 )
                 .child(
                     div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(if root.config.mcp_write_enabled {
+                            rgb(AMBER_SOFT)
+                        } else {
+                            rgb(CANVAS_BG)
+                        })
+                        .border_1()
+                        .border_color(if root.config.mcp_write_enabled {
+                            rgb(AMBER_BORDER)
+                        } else {
+                            rgb(BORDER_SUBTLE)
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if root.config.mcp_write_enabled {
+                                            rgb(AMBER_DARK)
+                                        } else {
+                                            rgb(TEXT_PRIMARY)
+                                        })
+                                        .child(if root.config.mcp_write_enabled {
+                                            "MCP 写入权限：已开启（Action 注册/挂载/启停 + 表单 JS 保存）"
+                                        } else {
+                                            "MCP 写入权限：已锁定为只读模式"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new("toggle-mcp-write-card")
+                                    .outline()
+                                    .compact()
+                                    .label(if root.config.mcp_write_enabled {
+                                        "切回只读"
+                                    } else {
+                                        "开启写入"
+                                    })
+                                    .on_click(cx.listener(|root, _, _, cx| {
+                                        root.on_toggle_mcp_write(cx);
+                                    })),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
                         .text_xs()
                         .text_color(rgb(TEXT_MUTED))
                         .child(
-                            "支持工具：e9_list_connections（含归属客户与 SVN/Git）· e9_list_customers（含关联环境）· \
-                             e9_workflow_overview · e9_get_node_actions · e9_get_workflow_form_js · \
-                             e9_get_mode_form_js · e9_list_ecode · e9_get_ecode · e9_query",
+                            "支持工具：e9_list_connections · e9_workflow_overview · e9_get_node_actions · \
+                             e9_get_workflow_form_js · e9_create_custom_action · e9_attach_node_action · \
+                             e9_toggle_node_action · e9_save_workflow_form_js · e9_list_ecode · e9_get_ecode",
                         ),
                 ),
         )

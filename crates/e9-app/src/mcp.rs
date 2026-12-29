@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -30,6 +31,7 @@ use e9_core::query::{
 use e9_core::secrets::{SecretKind, SecretStore};
 use e9_core::session::{self, ReloginCoordinator};
 use e9_core::snapshot::OfflineSnapshot;
+use e9_core::write_ops::{self, CustomActionParam};
 use e9_core::{E9Error, OaClient};
 use serde_json::{json, Value};
 
@@ -102,6 +104,8 @@ pub struct McpRegistry {
     secrets: Arc<RwLock<Option<Arc<SecretStore>>>>,
     /// 跨线程共享的静默重登协调器（单飞锁 + 防锁号熔断）。
     relogin: Arc<ReloginCoordinator>,
+    /// 是否允许 MCP 执行写入操作（新增/挂载/启停 Action、保存表单 JS）。
+    write_enabled: Arc<AtomicBool>,
 }
 
 /// 将临时连接错误转为紧凑的中文状态提示。
@@ -125,6 +129,27 @@ impl McpRegistry {
         if let Ok(mut g) = self.secrets.write() {
             *g = Some(secrets);
         }
+    }
+
+    /// 设置是否允许 MCP 执行写入操作。
+    pub fn set_write_enabled(&self, enabled: bool) {
+        self.write_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// 当前是否允许 MCP 执行写入操作。
+    pub fn is_write_enabled(&self) -> bool {
+        self.write_enabled.load(Ordering::Relaxed)
+    }
+
+    /// 校验写入权限，未开启时返回明确中文提示。
+    fn ensure_write_allowed(&self) -> Result<(), String> {
+        if !self.is_write_enabled() {
+            return Err(
+                "当前已关闭 MCP 写入权限（只读模式），请在 oa-info 桌面端开启「允许 MCP 写入」后再操作。"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     /// 获取共享的静默重登协调器（供 RootView 复用）。
@@ -1084,6 +1109,88 @@ fn tool_definitions() -> Vec<Value> {
                 "required": ["id"]
             }
         }),
+        json!({
+            "name": "e9_create_custom_action",
+            "description": "【写入】在泛微 E9 集成中心注册一个新的自定义接口 Action（对应 getInterfaceRegisterCustomOperation）。注册前会自动校验唯一性；注册成功后可调用 e9_attach_node_action 将其挂载到流程节点。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "env_id": { "type": "string", "description": "可选。目标 E9 环境 ID 或名称。" },
+                    "action_id": { "type": "string", "description": "必填。Action 唯一标识（如 DgfkRedFlushCheckAction）。" },
+                    "action_name": { "type": "string", "description": "可选。Action 显示名称，默认与 action_id 相同。" },
+                    "class_name": { "type": "string", "description": "必填。Java 实现类全限定名（如 com.sxebu.bip.action.DgfkRedFlushCheckAction）。" },
+                    "params": {
+                        "type": "array",
+                        "description": "可选。自定义参数列表，每项为 {fieldname, fieldvalue, isdatasource?}。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "fieldname": { "type": "string" },
+                                "fieldvalue": { "type": "string" },
+                                "isdatasource": { "type": "boolean" }
+                            },
+                            "required": ["fieldname"]
+                        }
+                    },
+                    "workflow_id": { "type": "string", "description": "可选。关联流程 ID。" },
+                    "node_id": { "type": "string", "description": "可选。关联节点 ID。" },
+                    "timing": { "type": "string", "enum": ["pre", "post"], "description": "可选。默认 post（节点后）。" }
+                },
+                "required": ["action_id", "class_name"]
+            }
+        }),
+        json!({
+            "name": "e9_attach_node_action",
+            "description": "【写入】将已注册的自定义 Action（或其他接口动作）挂载到指定泛微 E9 流程节点的前/后附加操作（对应 doAddAction）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "env_id": { "type": "string", "description": "可选。目标 E9 环境 ID 或名称。" },
+                    "workflow_id": { "type": "string", "description": "必填。流程 ID。" },
+                    "node_id": { "type": "string", "description": "必填。节点 ID。" },
+                    "action_id": { "type": "string", "description": "必填。已注册的 Action 标识（如 Dgfk01CheckAction）。" },
+                    "action_name": { "type": "string", "description": "可选。挂载显示名，默认同 action_id。" },
+                    "timing": { "type": "string", "enum": ["pre", "post"], "description": "可选。pre=节点前，post=节点后（默认 post）。" },
+                    "is_used": { "type": "boolean", "description": "可选。挂载后是否立即启用，默认 true。" },
+                    "interface_type": { "type": "string", "description": "可选。接口类型：3=自定义接口(默认)、1=DML、2=WebService、4=ESB。" }
+                },
+                "required": ["workflow_id", "node_id", "action_id"]
+            }
+        }),
+        json!({
+            "name": "e9_toggle_node_action",
+            "description": "【写入】启用或禁用泛微 E9 流程节点上已挂载的指定 Action（先读取该节点完整附加操作列表，仅修改目标项的启用状态再全量提交 editOperate，不影响其他附加操作）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "env_id": { "type": "string", "description": "可选。目标 E9 环境 ID 或名称。" },
+                    "workflow_id": { "type": "string", "description": "必填。流程 ID。" },
+                    "node_id": { "type": "string", "description": "必填。节点 ID。" },
+                    "timing": { "type": "string", "enum": ["pre", "post"], "description": "必填。pre=节点前附加操作，post=节点后附加操作。" },
+                    "target": { "type": "string", "description": "必填。要启用/禁用的目标 Action，支持传行 id（如 2_5422）、actionId（如 336）或 Action 名称。" },
+                    "enable": { "type": "boolean", "description": "必填。false=禁用，true=启用。" }
+                },
+                "required": ["workflow_id", "node_id", "timing", "target", "enable"]
+            }
+        }),
+        json!({
+            "name": "e9_save_workflow_form_js",
+            "description": "【写入】修改并保存泛微 E9 流程节点表单布局的前端 JS 代码（先加载完整布局/公式/字段权限，再通过服务端 AESencode 加密新脚本并调用 doSaveDesigner 保存，完整保留原布局单元格与样式）。建议修改前先调用 e9_get_workflow_form_js 备份原脚本。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "env_id": { "type": "string", "description": "可选。目标 E9 环境 ID 或名称。" },
+                    "workflow_id": { "type": "string", "description": "必填。流程 ID。" },
+                    "node_id": { "type": "string", "description": "必填。节点 ID。" },
+                    "scripts": { "type": "string", "description": "必填。新的完整表单前端 JS 代码（通常以 <script>...</script> 包裹，或传空串清空）。" },
+                    "form_id": { "type": "string", "description": "可选。表单 ID，留空自动探测。" },
+                    "layout_id": { "type": "string", "description": "可选。模板布局 ID，留空自动探测。" },
+                    "layout_type": { "type": "string", "description": "可选。模板类型：0=显示模板(默认)、1=打印模板、2=移动模板。" },
+                    "is_bill": { "type": "string", "description": "可选。是否单据，默认 \"1\"。" }
+                },
+                "required": ["workflow_id", "node_id", "scripts"]
+            }
+        }),
     ]
 }
 
@@ -1775,6 +1882,151 @@ fn call_tool(name: &str, args: &Value, registry: &McpRegistry) -> (bool, String)
                     .run_with_relogin(&conn, |client| get_ecode_file(client, id))
                     .map_err(|e| format!("获取 ecode 文件失败：{e}")),
             }
+        })(),
+        "e9_create_custom_action" => (|| {
+            registry.ensure_write_allowed()?;
+            let conn = registry.resolve(env_id)?;
+            let action_id = args
+                .get("action_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 action_id".to_string())?;
+            let action_name = args
+                .get("action_name")
+                .and_then(Value::as_str)
+                .unwrap_or(action_id);
+            let class_name = args
+                .get("class_name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 class_name".to_string())?;
+            let params: Vec<CustomActionParam> = args
+                .get("params")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let wf_id = args.get("workflow_id").and_then(Value::as_str);
+            let node_id = args.get("node_id").and_then(Value::as_str);
+            let is_pre = args.get("timing").and_then(Value::as_str) == Some("pre");
+            tracing::info!(env_id = %conn.env_id, action_id, class_name, "MCP 执行注册自定义 Action");
+            registry
+                .run_with_relogin(&conn, |client| {
+                    write_ops::create_custom_action(
+                        client,
+                        action_id,
+                        action_name,
+                        class_name,
+                        &params,
+                        wf_id,
+                        node_id,
+                        is_pre,
+                    )
+                })
+                .map_err(|e| format!("注册自定义 Action 失败：{e}"))
+        })(),
+        "e9_attach_node_action" => (|| {
+            registry.ensure_write_allowed()?;
+            let conn = registry.resolve(env_id)?;
+            let wf_id = args
+                .get("workflow_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 workflow_id".to_string())?;
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 node_id".to_string())?;
+            let action_id = args
+                .get("action_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 action_id".to_string())?;
+            let action_name = args.get("action_name").and_then(Value::as_str);
+            let is_pre = args.get("timing").and_then(Value::as_str) == Some("pre");
+            let is_used = args.get("is_used").and_then(Value::as_bool).unwrap_or(true);
+            let iface_type = args.get("interface_type").and_then(Value::as_str);
+            tracing::info!(env_id = %conn.env_id, wf_id, node_id, action_id, is_pre, "MCP 执行挂载节点 Action");
+            registry
+                .run_with_relogin(&conn, |client| {
+                    write_ops::attach_node_action(
+                        client,
+                        wf_id,
+                        node_id,
+                        action_id,
+                        action_name,
+                        is_pre,
+                        is_used,
+                        iface_type,
+                    )
+                })
+                .map_err(|e| format!("挂载节点 Action 失败：{e}"))
+        })(),
+        "e9_toggle_node_action" => (|| {
+            registry.ensure_write_allowed()?;
+            let conn = registry.resolve(env_id)?;
+            let wf_id = args
+                .get("workflow_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 workflow_id".to_string())?;
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 node_id".to_string())?;
+            let is_pre = match args.get("timing").and_then(Value::as_str) {
+                Some("pre") => true,
+                Some("post") => false,
+                _ => return Err("缺少必填参数 timing（请传 \"pre\" 或 \"post\"）".to_string()),
+            };
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 target".to_string())?;
+            let enable = args
+                .get("enable")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "缺少必填参数 enable（true/false）".to_string())?;
+            tracing::info!(env_id = %conn.env_id, wf_id, node_id, target, enable, "MCP 执行启停节点 Action");
+            registry
+                .run_with_relogin(&conn, |client| {
+                    write_ops::toggle_node_action(client, wf_id, node_id, is_pre, target, enable)
+                })
+                .map_err(|e| format!("更新节点 Action 启用状态失败：{e}"))
+        })(),
+        "e9_save_workflow_form_js" => (|| {
+            registry.ensure_write_allowed()?;
+            let conn = registry.resolve(env_id)?;
+            let wf_id = args
+                .get("workflow_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 workflow_id".to_string())?;
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 node_id".to_string())?;
+            let scripts = args
+                .get("scripts")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 scripts".to_string())?;
+            let form_id = args.get("form_id").and_then(Value::as_str);
+            let layout_id = args.get("layout_id").and_then(Value::as_str);
+            let layout_type = args
+                .get("layout_type")
+                .and_then(Value::as_str)
+                .unwrap_or("0");
+            let is_bill = args
+                .get("is_bill")
+                .and_then(Value::as_str)
+                .unwrap_or("1");
+            tracing::info!(env_id = %conn.env_id, wf_id, node_id, len = scripts.len(), "MCP 执行保存流程节点布局 JS");
+            registry
+                .run_with_relogin(&conn, |client| {
+                    write_ops::save_workflow_form_js(
+                        client,
+                        wf_id,
+                        node_id,
+                        scripts,
+                        form_id,
+                        layout_id,
+                        layout_type,
+                        is_bill,
+                    )
+                })
+                .map_err(|e| format!("保存流程节点布局 JS 失败：{e}"))
         })(),
         other => Err(format!("未知工具：{other}")),
     };

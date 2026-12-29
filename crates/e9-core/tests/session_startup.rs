@@ -836,3 +836,133 @@ fn captcha_ai_url_and_response_parsing() {
     });
     assert_eq!(parse_captcha_response(&resp2).unwrap(), "4829");
 }
+
+#[test]
+fn e9_write_ops_action_and_save_form_js_flow() {
+    use e9_core::write_ops::{
+        attach_node_action, create_custom_action, save_workflow_form_js, toggle_node_action,
+        weaver_aes_encrypt, CustomActionParam,
+    };
+
+    // 验证 Weaver AES 传输加密格式（hex + 0a + _ec_）
+    let enc = weaver_aes_encrypt("<script>alert(1);</script>", "0123456789abcdef").unwrap();
+    assert!(enc.ends_with("0a_ec_"));
+
+    let key = test_key_2048();
+    let rsa_pub = spki_base64(key);
+    let server = spawn(move |req| match req.path_only() {
+        "/api/integration/common1/checkTableFieldValueUnique" => {
+            MockResponse::json(r#"{"isNotUnique":false,"status":"1"}"#)
+        }
+        "/api/integration/workflowflow/getInterfaceRegisterCustomOperation" => {
+            MockResponse::json(r#"{"ret":true,"relatedId":336,"status":"1"}"#)
+        }
+        "/api/workflow/nodeSetting/addInOperate/doAddAction" => MockResponse::json(r#"{}"#),
+        "/api/workflow/nodeSetting/addInOperate/getPreAddInOperateCondition" => {
+            MockResponse::json_value(&serde_json::json!({
+                "datas": [
+                    { "id": "1_19878", "isUse": "1", "operateName": "字段赋值" },
+                    { "id": "2_5422", "isUse": "1", "actionId": "336", "operateName": "DgfkRedFlushCheckAction" }
+                ]
+            }))
+        }
+        "/api/workflow/nodeSetting/addInOperate/editOperate" => {
+            assert!(req.body.contains("id_0=1_19878"));
+            assert!(req.body.contains("isUsed_0=1"));
+            assert!(req.body.contains("id_1=2_5422"));
+            assert!(req.body.contains("isUsed_1=0"));
+            assert!(req.body.contains("rowSum=2"));
+            MockResponse::json(r#"{"success":true,"hasCheck":"true"}"#)
+        }
+        "/api/workflow/wfexceldesign/doLoadDesigner" => {
+            MockResponse::json_value(&serde_json::json!({
+                "layoutInfo": {
+                    "layoutname": "01.申请显示模板",
+                    "isfixed": "1",
+                    "scripts": "OLD_ENC",
+                    "initscripts": "INIT_ENC",
+                    "datajson": "{\"eformdesign\":{}}",
+                    "pluginjson": "{\"main_sheet\":{}}"
+                },
+                "commonParam": { "nodetype": 0, "isactive": 1 },
+                "formulaInfo": {}
+            }))
+        }
+        "/api/workflow/wfexceldesign/doLoadFormInfo" => {
+            MockResponse::json_value(&serde_json::json!({
+                "formInfo": {
+                    "main": {
+                        "fields": [{ "fieldid": 46589, "viewattr": 2, "isonlyshow": 0, "attrcontent": "" }]
+                    },
+                    "detail_1": {
+                        "detailattr": { "groupid": 1, "isadd": 1 },
+                        "fields": []
+                    }
+                }
+            }))
+        }
+        "/rsa/weaver.rsa.GetRsaInfo" => MockResponse::json_value(&serde_json::json!({
+            "rsa_flag": "1",
+            "rsa_pub": rsa_pub,
+            "rsa_code": "1"
+        })),
+        "/api/workflow/wfexceldesign/AESencode" => {
+            MockResponse::json(r#"{"result":"NEW_ENCODED_HEX","status":"success"}"#)
+        }
+        "/api/workflow/wfexceldesign/doSaveDesigner" => {
+            assert!(req.body.contains("scripts=NEW_ENCODED_HEX"));
+            assert!(req.body.contains("detailnum=1"));
+            assert!(req.body.contains("viewattr_46589="));
+            MockResponse::json(r#"{"formid":-1183,"wfid":2821,"nodeid":25979,"layoutid":78002}"#)
+        }
+        _ => MockResponse::status(404),
+    });
+
+    let client = engine(&server.base).client;
+
+    let r1 = create_custom_action(
+        &client,
+        "DgfkRedFlushCheckAction",
+        "DgfkRedFlushCheckAction",
+        "com.sxebu.bip.action.DgfkRedFlushCheckAction",
+        &[CustomActionParam {
+            fieldname: "testArg".to_string(),
+            fieldvalue: "111".to_string(),
+            isdatasource: false,
+        }],
+        Some("2821"),
+        Some("25979"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(r1.get("related_id").and_then(|v| v.as_i64()), Some(336));
+
+    let r2 = attach_node_action(
+        &client,
+        "2821",
+        "25979",
+        "DgfkRedFlushCheckAction",
+        None,
+        false,
+        true,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r2.get("success").and_then(|v| v.as_bool()), Some(true));
+
+    let r3 = toggle_node_action(&client, "2821", "25979", true, "2_5422", false).unwrap();
+    assert_eq!(r3.get("enabled").and_then(|v| v.as_bool()), Some(false));
+
+    let r4 = save_workflow_form_js(
+        &client,
+        "2821",
+        "25979",
+        "<script>console.log('ok');</script>",
+        Some("-1183"),
+        Some("78002"),
+        "0",
+        "1",
+    )
+    .unwrap();
+    assert_eq!(r4.get("success").and_then(|v| v.as_bool()), Some(true));
+}

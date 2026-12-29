@@ -31,6 +31,7 @@ pub mod session;
 pub mod snapshot;
 pub mod tls;
 pub mod updater;
+pub mod write_ops;
 
 pub use config::{AppConfig, Environment};
 pub use cookies::SessionJar;

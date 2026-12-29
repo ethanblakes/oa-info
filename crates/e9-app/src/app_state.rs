@@ -340,6 +340,7 @@ impl RootView {
         let brand_icon = decode_png_bgra(BRAND_ICON_BYTES).ok();
         let relogin = mcp_registry.relogin_coordinator();
         mcp_registry.set_secrets(Arc::clone(&secrets));
+        mcp_registry.set_write_enabled(config.mcp_write_enabled);
         mcp_registry.set_customers(config.customers.clone());
         mcp_registry.set_environments(config.environments.clone());
         let mut this = Self {
@@ -706,6 +707,16 @@ impl RootView {
             self.mcp_info.url.clone(),
         ));
         self.mcp_toast = Some("MCP 地址已复制到剪贴板".into());
+        cx.notify();
+    }
+
+    /// 切换 MCP 写入权限（允许/禁止 Agent 注册挂载启停 Action 与修改流程布局 JS）。
+    pub fn on_toggle_mcp_write(&mut self, cx: &mut Context<Self>) {
+        let next = !self.config.mcp_write_enabled;
+        self.config.mcp_write_enabled = next;
+        self.mcp_registry.set_write_enabled(next);
+        let cfg = self.config.clone();
+        self.persist_config(cfg, cx);
         cx.notify();
     }
 

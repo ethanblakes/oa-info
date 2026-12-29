@@ -98,6 +98,13 @@ pub struct AppConfig {
     /// 验证码 AI 自动识别配置（仅非敏感地址与模型名；API Key 存系统钥匙串）。
     #[serde(default)]
     pub captcha_ai: CaptchaAiConfig,
+    /// 是否允许 MCP 执行写入操作（新增/挂载/启停 Action、修改流程表单 JS；默认开启，可在界面随时切换为只读）。
+    #[serde(default = "default_mcp_write_enabled")]
+    pub mcp_write_enabled: bool,
+}
+
+fn default_mcp_write_enabled() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -111,6 +118,7 @@ impl Default for AppConfig {
             offline_snapshots: Vec::new(),
             update_url: String::new(),
             captcha_ai: CaptchaAiConfig::default(),
+            mcp_write_enabled: default_mcp_write_enabled(),
         }
     }
 }
