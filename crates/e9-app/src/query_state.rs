@@ -101,6 +101,8 @@ pub struct QueryWorkbenchState {
     pub show_json: bool,
     /// true = 展示选中行 raw；false = 展示整包 raw_json。
     pub json_is_row: bool,
+    /// 筛选字段超过默认折叠阈值时，是否展开全部高级筛选条件。
+    pub show_all_filters: bool,
     /// 最近一次执行的用户筛选。
     pub last_filters: Vec<(String, String)>,
 }
@@ -129,6 +131,7 @@ impl QueryWorkbenchState {
             selected_row: None,
             show_json: false,
             json_is_row: false,
+            show_all_filters: false,
             last_filters: Vec::new(),
         }
     }
@@ -177,6 +180,7 @@ impl QueryWorkbenchState {
     ) {
         self.params.clear();
         self.pending_conditions.clear();
+        self.show_all_filters = false;
         for spec in specs {
             let prefilled = filters
                 .iter()

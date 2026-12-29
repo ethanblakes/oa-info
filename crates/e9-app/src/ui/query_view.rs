@@ -123,60 +123,80 @@ fn render_header(root: &RootView, cx: &mut Context<RootView>) -> Div {
     header
 }
 
-/// 筛选区：静态参数 + 条件字段（Select 选项按钮组 / 其余 Input 输入框）+ 查询/重置。
-fn render_filters(root: &RootView, cx: &mut Context<RootView>) -> Div {
-    let query = &root.query;
-    let mut row = div().flex().flex_row().flex_wrap().items_end().gap(px(10.));
+/// 默认首屏展示的筛选字段数，超出部分自动折叠到「更多条件」抽屉，避免把查询按钮与表格挤出屏幕。
+const DEFAULT_VISIBLE_FILTERS: usize = 6;
 
-    for (param_index, param) in query.params.iter().enumerate() {
-        let label = if param.required {
-            format!("{} *", param.label)
+/// 渲染单个筛选字段控件（Select 选项按钮组 / Input 输入框 / 只读兜底）。
+fn render_filter_field(
+    param_index: usize,
+    param: &crate::query_state::ParamInput,
+    cx: &mut Context<RootView>,
+) -> Div {
+    let label = if param.required {
+        format!("{} *", param.label)
+    } else {
+        param.label.clone()
+    };
+    let mut field_col = div().flex().flex_col().gap(px(4.)).child(
+        div()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(SharedString::from(label)),
+    );
+
+    if param.kind == ParamKind::Select && !param.options.is_empty() {
+        let mut group = div().flex().flex_row().flex_wrap().gap(px(4.));
+        for (opt_idx, opt) in param.options.iter().enumerate() {
+            let key = opt.key.clone();
+            let opt_label = if opt.label.trim().is_empty() {
+                "不限".to_string()
+            } else {
+                opt.label.clone()
+            };
+            let mut button =
+                Button::new(SharedString::from(format!("qp-{param_index}-{opt_idx}")))
+                    .compact()
+                    .label(opt_label)
+                    .on_click(cx.listener(move |root, _, _, cx| {
+                        root.on_query_select_value(param_index, key.clone(), cx);
+                    }));
+            if param.value == opt.key {
+                button = button.primary();
+            } else {
+                button = button.outline();
+            }
+            group = group.child(button);
+        }
+        field_col = field_col.child(group);
+    } else if let Some(input) = param.input.as_ref() {
+        field_col = field_col.child(div().w(px(180.)).child(Input::new(input)));
+    } else {
+        // 无输入框兜底（如条件元数据未提供选项的 Select）：只读展示当前值。
+        let text = if param.value.is_empty() {
+            "（无输入项）".to_string()
         } else {
-            param.label.clone()
+            param.value.clone()
         };
-        let mut field_col = div().flex().flex_col().gap(px(4.)).child(
+        field_col = field_col.child(
             div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(SharedString::from(label)),
+                .child(SharedString::from(text)),
         );
+    }
+    field_col
+}
 
-        if param.kind == ParamKind::Select && !param.options.is_empty() {
-            let mut group = div().flex().flex_row().flex_wrap().gap(px(4.));
-            for (opt_idx, opt) in param.options.iter().enumerate() {
-                let key = opt.key.clone();
-                let mut button =
-                    Button::new(SharedString::from(format!("qp-{param_index}-{opt_idx}")))
-                        .compact()
-                        .label(opt.label.clone())
-                        .on_click(cx.listener(move |root, _, _, cx| {
-                            root.on_query_select_value(param_index, key.clone(), cx);
-                        }));
-                if param.value == opt.key {
-                    button = button.primary();
-                } else {
-                    button = button.outline();
-                }
-                group = group.child(button);
-            }
-            field_col = field_col.child(group);
-        } else if let Some(input) = param.input.as_ref() {
-            field_col = field_col.child(div().w(px(180.)).child(Input::new(input)));
-        } else {
-            // 无输入框兜底（如条件元数据未提供选项的 Select）：只读展示当前值。
-            let text = if param.value.is_empty() {
-                "（无输入项）".to_string()
-            } else {
-                param.value.clone()
-            };
-            field_col = field_col.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(SharedString::from(text)),
-            );
-        }
-        row = row.child(field_col);
+/// 筛选区：静态参数 + 条件字段（超出 6 项自动折叠到可滚动抽屉）+ 查询/重置。
+fn render_filters(root: &RootView, cx: &mut Context<RootView>) -> Div {
+    let query = &root.query;
+    let total_params = query.params.len();
+    let hidden_count = total_params.saturating_sub(DEFAULT_VISIBLE_FILTERS);
+    let primary_end = total_params.min(DEFAULT_VISIBLE_FILTERS);
+
+    let mut row = div().flex().flex_row().flex_wrap().items_end().gap(px(10.));
+    for (param_index, param) in query.params[..primary_end].iter().enumerate() {
+        row = row.child(render_filter_field(param_index, param, cx));
     }
 
     let mut actions = div().flex().flex_row().items_center().gap(px(8.)).child(
@@ -194,7 +214,45 @@ fn render_filters(root: &RootView, cx: &mut Context<RootView>) -> Div {
                 .on_click(cx.listener(|root, _, window, cx| root.on_query_reset(window, cx))),
         );
     }
-    row.child(actions)
+    if hidden_count > 0 {
+        let toggle_label = if query.show_all_filters {
+            "收起更多条件".to_string()
+        } else {
+            format!("更多条件 (+{hidden_count})")
+        };
+        actions = actions.child(
+            Button::new("query-toggle-extra-filters")
+                .ghost()
+                .compact()
+                .label(toggle_label)
+                .on_click(cx.listener(|root, _, _, cx| {
+                    root.query.show_all_filters = !root.query.show_all_filters;
+                    cx.notify();
+                })),
+        );
+    }
+    row = row.child(actions);
+
+    let mut container = div().flex().flex_col().gap(px(8.)).child(row);
+    if hidden_count > 0 && query.show_all_filters {
+        let mut extra_grid = div().flex().flex_row().flex_wrap().items_end().gap(px(10.));
+        for (offset, param) in query.params[primary_end..].iter().enumerate() {
+            extra_grid = extra_grid.child(render_filter_field(primary_end + offset, param, cx));
+        }
+        container = container.child(
+            div()
+                .id("query-extra-filters-scroll")
+                .max_h(px(220.))
+                .overflow_y_scroll()
+                .p(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
+                .child(extra_grid),
+        );
+    }
+    container
 }
 
 /// 主体：左侧结果区（表格/空态/分页）+ 右侧 JSON 面板（show_json 时）。
