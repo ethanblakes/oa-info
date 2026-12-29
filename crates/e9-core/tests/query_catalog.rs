@@ -55,8 +55,8 @@ fn hint_keys(item: &QueryItem) -> Vec<&'static str> {
 
 #[test]
 fn catalog_counts_match_design_155_and_breakdown() {
-    assert_eq!(count(), 155);
-    assert_eq!(all_items().len(), 155);
+    assert_eq!(count(), 161);
+    assert_eq!(all_items().len(), 161);
 
     let per_category: Vec<(Category, usize)> = Category::ALL
         .iter()
@@ -65,7 +65,7 @@ fn catalog_counts_match_design_155_and_breakdown() {
     assert_eq!(
         per_category,
         vec![
-            (Category::System, 20),
+            (Category::System, 26),
             (Category::Workflow, 44),
             (Category::Cube, 60),
             (Category::Integration, 31),
@@ -119,7 +119,7 @@ fn ids_are_unique_lowercase_dotted_and_prefixed_by_category() {
             prefix
         );
     }
-    assert_eq!(ids.len(), 155);
+    assert_eq!(ids.len(), 161);
 }
 
 #[test]
@@ -304,7 +304,7 @@ fn drills_reference_existing_targets_and_params() {
             }
         }
     }
-    assert_eq!(drill_total, 77, "钻取声明总数应与设计一致（77）");
+    assert_eq!(drill_total, 83, "钻取声明总数应与设计一致（83）");
 }
 
 #[test]
@@ -330,7 +330,7 @@ fn condition_items_exist_and_use_conditions_pipeline() {
             item.id
         );
     }
-    assert_eq!(declared, 19, "condition_item 声明数应与设计一致（19）");
+    assert_eq!(declared, 20, "condition_item 声明数应与设计一致（20）");
 }
 
 #[test]
@@ -519,7 +519,7 @@ fn weatable_entry_keys_and_columns_hints_match_design() {
         .iter()
         .filter(|item| matches!(item.pipeline, Pipeline::WeaTable(_)))
         .collect();
-    assert_eq!(wea.len(), 31, "WeaTable 条目数应与设计一致（31）");
+    assert_eq!(wea.len(), 33, "WeaTable 条目数应与设计一致（33）");
 
     let mut top_sessionkey = 0usize;
     let mut top_data_key = 0usize;
@@ -534,7 +534,7 @@ fn weatable_entry_keys_and_columns_hints_match_design() {
             None => unreachable!("已过滤为 WeaTable"),
         }
     }
-    assert_eq!(top_sessionkey, 22);
+    assert_eq!(top_sessionkey, 24);
     assert_eq!(top_data_key, 1);
     assert_eq!(typed_datas, 5);
     assert_eq!(nested_sessionkey, 3);

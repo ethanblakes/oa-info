@@ -810,7 +810,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "e9_list_queries",
-            "description": "检索 oa-info 内置的全部 155 个 E9 只读查询接口目录。支持按分类（system/workflow/cube/integration）和关键词过滤。返回每个接口的 query_id、标题、用途说明、pipeline_type（数据形态，避免把 conditions_metadata 误当数据列表）、参数列表及可钻取下游接口。",
+            "description": "检索 oa-info 内置的全部 161 个 E9 只读查询接口目录。支持按分类（system/workflow/cube/integration）和关键词过滤。返回每个接口的 query_id、标题、用途说明、pipeline_type（数据形态，避免把 conditions_metadata 误当数据列表）、参数列表及可钻取下游接口。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2204,8 +2204,12 @@ fn build_api_guide(topic: &str) -> Value {
             "system",
             json!({
                 "topic": "system",
-                "title": "系统与角色权限",
+                "title": "系统与角色权限 / 人员查询",
                 "recommended_steps": [
+                    "人员查询列表：e9_query(query_id=\"sys.hrm.list\", params={\"resourcename\":\"姓名或登录名\",\"status\":\"8\"}) → 拿到人员 id 后可继续查卡片/系统信息/角色",
+                    "人员详情卡片：e9_query(query_id=\"sys.hrm.card\", params={\"id\":\"<人员ID>\"})",
+                    "人员系统信息（登录名/安全级别）：e9_query(query_id=\"sys.hrm.sysinfo\", params={\"id\":\"<人员ID>\"})",
+                    "人员所属角色：e9_query(query_id=\"sys.hrm.roles\", params={\"id\":\"<人员ID>\"})",
                     "角色列表：e9_query(query_id=\"sys.role.list\")",
                     "权限组/组织树/流程首页统计：e9_list_queries(category=\"system\")"
                 ]
