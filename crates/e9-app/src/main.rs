@@ -27,6 +27,7 @@ use gpui_kit::{
     px, size, App, AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds,
     WindowOptions,
 };
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::app_state::RootView;
@@ -108,7 +109,6 @@ fn main() {
                 #[cfg(not(windows))]
                 {
                     let _ = &mcp_info_win;
-                    let _ = (HasWindowHandle::window_handle, RawWindowHandle::Win32);
                 }
                 cx.new(|cx| RootView::new(window, mcp_registry_win, mcp_info_win, cx))
             })

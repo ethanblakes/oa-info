@@ -310,6 +310,7 @@ mod imp {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 mod imp {
     pub fn set_window_icon(_hwnd_raw: isize) {}
     pub fn hide_window(_hwnd_raw: isize) {}
@@ -318,4 +319,6 @@ mod imp {
     pub fn notify(_title: &str, _message: &str) {}
 }
 
-pub use imp::{hide_window, notify, set_window_icon, start_tray};
+#[cfg(windows)]
+pub use imp::{hide_window, set_window_icon, start_tray};
+pub use imp::notify;
