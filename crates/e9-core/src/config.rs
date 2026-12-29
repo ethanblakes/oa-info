@@ -57,6 +57,20 @@ fn default_keepalive_interval_secs() -> u64 {
     DEFAULT_KEEPALIVE_INTERVAL_SECS
 }
 
+/// 验证码 AI 识图配置（OpenAI 兼容接口；API Key 单独存于系统钥匙串，不落盘 config.json）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CaptchaAiConfig {
+    /// 是否启用验证码自动识别填充（仅填充输入框，绝不自动提交登录）。
+    #[serde(default)]
+    pub enabled: bool,
+    /// OpenAI 兼容接口 Base URL（如 `https://dashscope.aliyuncs.com/compatible-mode/v1`）。
+    #[serde(default)]
+    pub base_url: String,
+    /// 视觉识图模型名（如 `qwen-vl-max` / `gpt-4o-mini`）。
+    #[serde(default)]
+    pub model: String,
+}
+
 /// 应用配置（仅非敏感数据）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -81,6 +95,9 @@ pub struct AppConfig {
     /// 自定义更新清单地址（`latest.json` 或 GitHub Releases API；留空则使用构建时内置默认地址）。
     #[serde(default)]
     pub update_url: String,
+    /// 验证码 AI 自动识别配置（仅非敏感地址与模型名；API Key 存系统钥匙串）。
+    #[serde(default)]
+    pub captcha_ai: CaptchaAiConfig,
 }
 
 impl Default for AppConfig {
@@ -93,6 +110,7 @@ impl Default for AppConfig {
             keepalive: KeepaliveConfig::default(),
             offline_snapshots: Vec::new(),
             update_url: String::new(),
+            captcha_ai: CaptchaAiConfig::default(),
         }
     }
 }

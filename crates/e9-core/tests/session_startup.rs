@@ -811,3 +811,28 @@ fn updater_parses_latest_json_and_github_release_formats() {
     assert_eq!(info2.latest_version, "0.3.0");
     assert!(info2.download_url.ends_with("oa-info-macos-aarch64.zip"));
 }
+
+#[test]
+fn captcha_ai_url_and_response_parsing() {
+    use e9_core::captcha_ai::{build_completions_url, parse_captcha_response};
+
+    assert_eq!(
+        build_completions_url("https://dashscope.aliyuncs.com/compatible-mode/v1/").unwrap(),
+        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    );
+    assert_eq!(
+        build_completions_url("https://api.openai.com/v1/chat/completions").unwrap(),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert!(build_completions_url("ftp://invalid").is_err());
+
+    let resp1 = serde_json::json!({
+        "choices": [{ "message": { "content": " `A7b9` \n" } }]
+    });
+    assert_eq!(parse_captcha_response(&resp1).unwrap(), "A7b9");
+
+    let resp2 = serde_json::json!({
+        "choices": [{ "message": { "content": [{ "type": "text", "text": " 48 29 " }] } }]
+    });
+    assert_eq!(parse_captcha_response(&resp2).unwrap(), "4829");
+}

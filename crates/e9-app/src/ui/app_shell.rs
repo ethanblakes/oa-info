@@ -230,12 +230,55 @@ pub fn render_header(root: &RootView, cx: &mut Context<RootView>) -> Div {
         .child(SharedString::from(update_label))
         .on_click(cx.listener(|root, _, window, cx| root.open_update_dialog(window, cx)));
 
+    let ai_enabled = root.config.captcha_ai.enabled;
+    let ai_pill = div()
+        .id("shell-captcha-ai-pill")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.))
+        .px(px(10.))
+        .py(px(5.))
+        .rounded(px(14.))
+        .border_1()
+        .border_color(if ai_enabled {
+            rgb(EMERALD_BORDER)
+        } else {
+            rgb(BORDER_SUBTLE)
+        })
+        .bg(if ai_enabled {
+            rgb(EMERALD_SOFT)
+        } else {
+            rgb(SUB_SURFACE)
+        })
+        .cursor_pointer()
+        .hover(|s| s.border_color(rgb(BORDER_STRONG)))
+        .text_xs()
+        .text_color(if ai_enabled {
+            rgb(EMERALD_DARK)
+        } else {
+            rgb(TEXT_MUTED)
+        })
+        .child(
+            div()
+                .size(px(6.))
+                .rounded(px(3.))
+                .bg(if ai_enabled {
+                    rgb(EMERALD)
+                } else {
+                    rgb(0xa1a1aa)
+                }),
+        )
+        .child(if ai_enabled { "AI 识图开" } else { "AI 识图" })
+        .on_click(cx.listener(|root, _, window, cx| root.open_captcha_ai_editor(window, cx)));
+
     let right_actions = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(8.))
         .child(update_pill)
+        .child(ai_pill)
         .child(keepalive_pill)
         .child(mcp_pill);
 

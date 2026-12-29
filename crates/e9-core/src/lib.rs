@@ -16,6 +16,7 @@
 //!
 //! 安全约定：密码/Cookie 只经 [`secrets`] 进出钥匙串；任何日志不得包含凭证值。
 
+pub mod captcha_ai;
 pub mod config;
 pub mod cookies;
 pub mod e10;

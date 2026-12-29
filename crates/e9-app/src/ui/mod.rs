@@ -9,6 +9,7 @@
 //! - 侧边栏用普通布局列替代 component::sidebar（v1 仅一个禁用占位项）。
 
 pub mod app_shell;
+pub mod captcha_ai_dialog;
 pub mod customer_view;
 pub mod dialogs;
 pub mod env_view;

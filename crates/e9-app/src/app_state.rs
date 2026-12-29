@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use e9_core::captcha_ai::{self, AI_KEYRING_ENV_ID};
 use e9_core::config::{
-    self, AppConfig, CustomerCard, Environment, KeepaliveConfig, SystemKind,
+    self, AppConfig, CaptchaAiConfig, CustomerCard, Environment, KeepaliveConfig, SystemKind,
     MAX_KEEPALIVE_INTERVAL_SECS, MIN_KEEPALIVE_INTERVAL_SECS,
 };
 use e9_core::query::{Category, ParamKind, QueryItem, QueryOutcome};
@@ -130,6 +131,8 @@ pub struct LoginFormState {
     pub pending_account: Option<String>,
     /// 待写入密码输入框的值（仅内存预填，来自钥匙串）。
     pub pending_password: Option<String>,
+    /// 待写入验证码输入框的值（来自 AI 自动识图填充，绝不自动提交）。
+    pub pending_code: Option<String>,
     /// 待清空验证码输入框（换图/换环境时置位）。
     pub clear_code: bool,
 }
@@ -156,6 +159,7 @@ impl LoginFormState {
             status: None,
             pending_account: None,
             pending_password: None,
+            pending_code: None,
             clear_code: false,
         }
     }
@@ -172,6 +176,7 @@ impl LoginFormState {
         self.failures = 0;
         self.cooldown_secs = None;
         self.status = None;
+        self.pending_code = None;
         self.clear_code = true;
     }
 }
@@ -236,6 +241,15 @@ pub struct UpdateDialogState {
     pub error: Option<SharedString>,
 }
 
+/// 验证码 AI 识图配置弹窗状态。
+pub struct CaptchaAiEditorState {
+    pub enabled: bool,
+    pub base_url: Entity<InputState>,
+    pub api_key: Entity<InputState>,
+    pub model: Entity<InputState>,
+    pub error: Option<SharedString>,
+}
+
 /// 应用根视图：持有配置/钥匙串/各环境会话与全部 UI 状态。
 pub struct RootView {
     /// 非敏感配置（config.json）。
@@ -294,6 +308,10 @@ pub struct RootView {
     pub available_update: Option<UpdateInfo>,
     /// 检查更新弹窗状态（Some 时渲染遮罩）。
     pub update_dialog: Option<UpdateDialogState>,
+    /// 验证码 AI 识图配置弹窗（Some 时渲染遮罩）。
+    pub captcha_ai_editor: Option<CaptchaAiEditorState>,
+    /// 验证码 AI 识别代数（防旧图回调覆盖新验证码）。
+    captcha_ai_gen: u64,
 }
 
 impl RootView {
@@ -353,6 +371,8 @@ impl RootView {
             snapshot_export: None,
             available_update: None,
             update_dialog: None,
+            captcha_ai_editor: None,
+            captcha_ai_gen: 0,
         };
         // 启动时自动重新挂载已保存的离线快照 .zip
         let saved_paths = this.config.offline_snapshots.clone();
@@ -1271,7 +1291,170 @@ impl RootView {
         .detach();
     }
 
-    /// 打开「检查更新」弹窗并自动检查一次最新版本。
+    // ───────────────────────── 验证码 AI 识图（仅自动填充，绝不自动提交） ─────────────────────────
+
+    /// 打开验证码 AI 识图设置弹窗（API Key 从系统钥匙串读取预填）。
+    pub fn open_captcha_ai_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = &self.config.captcha_ai;
+        let saved_key = self
+            .secrets
+            .get(AI_KEYRING_ENV_ID, SecretKind::AiApiKey)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let base_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://dashscope.aliyuncs.com/compatible-mode/v1")
+                .default_value(cfg.base_url.clone())
+        });
+        let api_key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("sk-...")
+                .default_value(saved_key)
+        });
+        let model = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如：qwen-vl-max / gpt-4o-mini")
+                .default_value(cfg.model.clone())
+        });
+        self.captcha_ai_editor = Some(CaptchaAiEditorState {
+            enabled: cfg.enabled,
+            base_url,
+            api_key,
+            model,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// 取消验证码 AI 识图设置。
+    pub fn on_captcha_ai_cancel(&mut self, cx: &mut Context<Self>) {
+        self.captcha_ai_editor = None;
+        cx.notify();
+    }
+
+    /// 校验并保存验证码 AI 识图配置（非敏感配置写 config.json，API Key 写系统钥匙串）。
+    pub fn on_captcha_ai_save(&mut self, cx: &mut Context<Self>) {
+        let (enabled, base_url, api_key, model) = {
+            let Some(ed) = self.captcha_ai_editor.as_ref() else {
+                return;
+            };
+            (
+                ed.enabled,
+                ed.base_url.read(cx).value().trim().to_string(),
+                ed.api_key.read(cx).value().trim().to_string(),
+                ed.model.read(cx).value().trim().to_string(),
+            )
+        };
+
+        if enabled {
+            if let Err(e) = captcha_ai::build_completions_url(&base_url) {
+                if let Some(ed) = self.captcha_ai_editor.as_mut() {
+                    ed.error = Some(e.to_string().into());
+                }
+                cx.notify();
+                return;
+            }
+            if model.is_empty() {
+                if let Some(ed) = self.captcha_ai_editor.as_mut() {
+                    ed.error = Some("开启自动识图时必须填写识图模型名称。".into());
+                }
+                cx.notify();
+                return;
+            }
+            if api_key.is_empty() {
+                if let Some(ed) = self.captcha_ai_editor.as_mut() {
+                    ed.error = Some("开启自动识图时必须填写 API Key。".into());
+                }
+                cx.notify();
+                return;
+            }
+        }
+
+        self.config.captcha_ai = CaptchaAiConfig {
+            enabled,
+            base_url,
+            model,
+        };
+        self.captcha_ai_editor = None;
+        let cfg = self.config.clone();
+        self.persist_config(cfg, cx);
+
+        let secrets = Arc::clone(&self.secrets);
+        cx.background_executor()
+            .spawn(async move {
+                if api_key.is_empty() {
+                    let _ = secrets.delete(AI_KEYRING_ENV_ID, SecretKind::AiApiKey);
+                } else if let Err(e) = secrets.set(AI_KEYRING_ENV_ID, SecretKind::AiApiKey, &api_key)
+                {
+                    tracing::warn!(error = %e, "保存 AI 识图 API Key 失败");
+                }
+            })
+            .detach();
+        cx.notify();
+    }
+
+    /// 验证码加载完成后按配置在后台调用 AI 识别并自动填充验证码输入框（绝不自动提交登录）。
+    fn trigger_captcha_ai_fill(
+        &mut self,
+        env_id: String,
+        image_bytes: Vec<u8>,
+        mime: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.captcha_ai_gen += 1;
+        let gen = self.captcha_ai_gen;
+        let cfg = self.config.captcha_ai.clone();
+        if !cfg.enabled
+            || cfg.base_url.trim().is_empty()
+            || cfg.model.trim().is_empty()
+            || image_bytes.is_empty()
+        {
+            return;
+        }
+        self.login_form.notice = Some("正在调用 AI 自动识别验证码…".into());
+        cx.notify();
+
+        let secrets = Arc::clone(&self.secrets);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let key = secrets
+                        .get(AI_KEYRING_ENV_ID, SecretKind::AiApiKey)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    captcha_ai::recognize_captcha(&cfg, &key, &image_bytes, &mime)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.captcha_ai_gen != gen
+                    || view.active_env.as_deref() != Some(env_id.as_str())
+                    || view.mode != Mode::Login
+                    || !view.login_form.has_captcha
+                {
+                    return;
+                }
+                match res {
+                    Ok(code) => {
+                        view.login_form.pending_code = Some(code);
+                        view.login_form.notice =
+                            Some("AI 已自动识别并填充验证码，请核对后手动点击登录。".into());
+                    }
+                    Err(e) => {
+                        view.login_form.notice =
+                            Some(format!("AI 识图未成功（{e}），请手动输入验证码。").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 检查更新弹窗打开（固定向官方 GitHub Releases 检查）。
     pub fn open_update_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.update_dialog = Some(UpdateDialogState {
             checking: false,
@@ -1419,6 +1602,11 @@ impl RootView {
             self.login_form
                 .code
                 .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        if let Some(code) = self.login_form.pending_code.take() {
+            self.login_form
+                .code
+                .update(cx, |state, cx| state.set_value(code, window, cx));
         }
     }
 
@@ -1580,7 +1768,8 @@ impl RootView {
                 self.mode = Mode::Main;
             }
             StartupOutcome::NeedCaptcha {
-                plaintext_warning, ..
+                captcha,
+                plaintext_warning,
             } => {
                 self.login_form.has_captcha = true;
                 self.login_form.captcha = captcha_img;
@@ -1590,6 +1779,8 @@ impl RootView {
                 if self.login_form.captcha.is_none() {
                     self.login_form.error =
                         Some("验证码图片解码失败，请点击图片位置刷新重试。".into());
+                } else {
+                    self.trigger_captcha_ai_fill(env.id.clone(), captcha.bytes, captcha.mime, cx);
                 }
             }
             StartupOutcome::NeedManualLogin { reason } => {
@@ -1751,7 +1942,7 @@ impl RootView {
                             .captcha
                             .as_ref()
                             .and_then(|c| decode_captcha(c).ok()),
-                        prepared.captcha.is_some(),
+                        prepared.captcha,
                         prepared.plaintext_warning,
                     )),
                     Err(e) => Err(e),
@@ -1767,12 +1958,13 @@ impl RootView {
         &mut self,
         env: Environment,
         account: String,
-        result: e9_core::Result<(Option<Arc<RenderImage>>, bool, bool)>,
+        result: e9_core::Result<(Option<Arc<RenderImage>>, Option<Captcha>, bool)>,
         cx: &mut Context<Self>,
     ) {
         self.login_form.status = None;
         match result {
-            Ok((captcha_img, has_captcha, plaintext_warning)) => {
+            Ok((captcha_img, captcha_raw, plaintext_warning)) => {
+                let has_captcha = captcha_raw.is_some();
                 self.login_form.prepared_for = Some(account.clone());
                 self.login_form.has_captcha = has_captcha;
                 self.login_form.captcha = captcha_img;
@@ -1783,16 +1975,16 @@ impl RootView {
                         Some("验证码图片解码失败，请点击图片位置刷新重试。".into());
                     return;
                 }
-                if !has_captcha {
-                    if plaintext_warning && !self.login_form.plaintext_acked {
-                        // HTTP 明文：必须用户确认后才提交。
-                        self.dialog = Some(DialogState::Plaintext);
-                    } else {
-                        let password = self.login_form.password.read(cx).value().to_string();
-                        self.start_submit(env, account, password, String::new(), cx);
-                    }
+                if let Some(cap) = captcha_raw {
+                    self.trigger_captcha_ai_fill(env.id.clone(), cap.bytes, cap.mime, cx);
+                } else if plaintext_warning && !self.login_form.plaintext_acked {
+                    // HTTP 明文：必须用户确认后才提交。
+                    self.dialog = Some(DialogState::Plaintext);
+                } else {
+                    let password = self.login_form.password.read(cx).value().to_string();
+                    self.start_submit(env, account, password, String::new(), cx);
                 }
-                // 有验证码：等待用户输入后点「登录」提交。
+                // 有验证码：AI 仅自动填充，等待用户核对后点「登录」提交。
             }
             Err(e) => {
                 self.login_form.prepared_for = None;
@@ -2101,11 +2293,20 @@ impl RootView {
                     }
                     Ok(false) => {
                         if let Some(p) = prepared {
+                            let cap_bytes = p.captcha_bytes.clone();
                             view.login_form.has_captcha = p.image_token.is_some();
                             view.login_form.captcha = captcha_img;
                             view.login_form.prepared_for = Some(env.login_id.clone());
                             view.login_form.clear_code = true;
                             view.e10_prepared.insert(env.id.clone(), p);
+                            if let Some(bytes) = cap_bytes {
+                                view.trigger_captcha_ai_fill(
+                                    env.id.clone(),
+                                    bytes,
+                                    String::new(),
+                                    cx,
+                                );
+                            }
                         }
                     }
                     Err(e) => {
@@ -2142,14 +2343,18 @@ impl RootView {
                 });
                 (Some(session), out)
             },
-            move |view, result, _cx| {
+            move |view, result, cx| {
                 view.login_form.status = None;
                 match result {
                     Ok((p, img)) => {
+                        let cap_bytes = p.captcha_bytes.clone();
                         view.login_form.has_captcha = p.image_token.is_some();
                         view.login_form.captcha = img;
                         view.login_form.clear_code = true;
                         view.e10_prepared.insert(env.id.clone(), p);
+                        if let Some(bytes) = cap_bytes {
+                            view.trigger_captcha_ai_fill(env.id.clone(), bytes, String::new(), cx);
+                        }
                     }
                     Err(e) => {
                         view.login_form.error = Some(format!("刷新 E10 验证码失败：{e}").into());
@@ -3684,6 +3889,7 @@ impl Render for RootView {
         let keepalive_editor = ui::keepalive_dialog::render(self, cx);
         let snapshot_export = ui::snapshot_dialog::render(self, cx);
         let update_dialog = ui::update_dialog::render(self, cx);
+        let captcha_ai_editor = ui::captcha_ai_dialog::render(self, cx);
         div()
             .relative()
             .size_full()
@@ -3699,6 +3905,7 @@ impl Render for RootView {
             .children(keepalive_editor)
             .children(snapshot_export)
             .children(update_dialog)
+            .children(captcha_ai_editor)
     }
 }
 
