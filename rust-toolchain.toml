@@ -1,0 +1,4 @@
+# 钉定 stable 通道（本机 1.101.0；workspace rust-version = 1.88 为下限，keyring MSRV）
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

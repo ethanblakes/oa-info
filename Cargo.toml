@@ -1,0 +1,60 @@
+# e9-info workspace：e9-core（协议/安全/编排，无 GUI）+ e9-app（GPUI 桌面界面）
+[workspace]
+resolver = "2"
+members = ["crates/e9-core", "crates/e9-app"]
+
+[workspace.package]
+version = "0.1.1"
+edition = "2021"
+rust-version = "1.88"
+
+# 版本钉定见 tech-design §三（2026-12-25 复核）；统一在此声明，成员用 workspace = true 引用
+[workspace.dependencies]
+e9-core = { path = "crates/e9-core" }
+# HTTP 客户端：关默认（去 http2），只开阻塞/COOKIE/JSON/rustls/字符集/系统代理
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "blocking",
+    "cookies",
+    "json",
+    "rustls",
+    "charset",
+    "system-proxy",
+] }
+# RSA 登录加密：pkcs1v15 + getrandom（OS RNG）；保留默认 encoding（DER 公钥解析必需）
+rsa = { version = "0.10", features = ["pkcs1v15", "getrandom"] }
+# OS 钥匙串：default feature v1 = Windows 凭据管理器 / Apple 钥匙串 / zbus secret-service
+keyring = "4.2"
+# Cookie 存储：关默认（去 public_suffix 省体积），只开 serde_json 序列化
+cookie_store = { version = "0.22", default-features = false, features = ["serde_json"] }
+# TLS：显式 aws-lc-rs provider（自定义指纹 verifier 用）
+rustls = { version = "0.23", features = ["aws-lc-rs"] }
+rustls-platform-verifier = "0.7"
+# 验证码解码：只开五种图片格式
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "gif",
+    "bmp",
+    "webp",
+] }
+base64 = "0.23"
+sha2 = "0.11"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "7"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+tracing = "0.1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+# 以下供 e9-app 使用（PT-05）
+tracing-subscriber = "0.3"
+gpui-kit = "=1.1.0"
+
+# release profile 按 tech-design §10.1：体积优先，但不设 panic="abort"
+# （GPUI 依赖 unwind 语义的崩溃恢复，稳定性优先）
+[profile.release]
+lto = "fat"
+opt-level = "z"
+codegen-units = 1
+strip = "symbols"

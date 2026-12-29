@@ -1,0 +1,37 @@
+[package]
+name = "e9-app"
+description = "泛微 E9 信息采集桌面应用（GPUI）：登录 + 主窗口骨架"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "oa-info"
+path = "src/main.rs"
+
+[dependencies]
+e9-core.workspace = true
+gpui-kit.workspace = true
+image.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+# 日志目录定位（{config_dir}/e9-info/logs/）
+dirs.workspace = true
+# 环境 id 生成（uuid v4）
+uuid.workspace = true
+# 获取原生窗口句柄（关闭进托盘 / 设置窗口图标）
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

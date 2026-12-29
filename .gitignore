@@ -1,0 +1,16 @@
+# Rust 构建产物
+/target/
+/spike/target/
+
+# 本地抓包与探测临时目录（可能含会话 Cookie/内网地址）
+/analysis/
+
+# 备份/临时文件
+**/*.rs.bak
+*.pdb
+
+# 操作系统杂项
+.DS_Store
+Thumbs.db
+
+# 注意：Cargo.lock 应当提交（桌面二进制应用，锁定依赖保证可复现构建）

@@ -1,0 +1,173 @@
+# 四端矩阵构建 + Tag 自动发版（Windows / macOS ARM64 & x64 / Linux）
+# 推送 v* 标签（如 git tag v0.2.0 && git push origin v0.2.0）即自动打包四端 .zip、
+# 计算 SHA-256、生成 latest.json 并发布 GitHub Release，供客户端自动检测与一键更新。
+name: build-and-release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # 构建期自动注入当前仓库的 GitHub Releases latest.json，客户端零配置自动检查更新
+  OA_INFO_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            bin: target/x86_64-pc-windows-msvc/release/oa-info.exe
+            archive: oa-info-windows-x86_64.zip
+          - os: macos-latest
+            platform: macos-aarch64
+            target: aarch64-apple-darwin
+            bin: target/aarch64-apple-darwin/release/oa-info
+            archive: oa-info-macos-aarch64.zip
+          - os: macos-latest
+            platform: macos-x86_64
+            target: x86_64-apple-darwin
+            bin: target/x86_64-apple-darwin/release/oa-info
+            archive: oa-info-macos-x86_64.zip
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            bin: target/x86_64-unknown-linux-gnu/release/oa-info
+            archive: oa-info-linux-x86_64.zip
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies (gpui)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            mesa-vulkan-drivers \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            pkg-config \
+            cmake \
+            zip
+
+      - name: Install NASM (aws-lc-rs, Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build (release)
+        run: cargo build --release --workspace --target ${{ matrix.target }}
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "${{ matrix.bin }}" -DestinationPath "dist/${{ matrix.archive }}" -Force
+
+      - name: Package release archive (macOS / Linux)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          chmod +x "${{ matrix.bin }}"
+          zip -j "dist/${{ matrix.archive }}" "${{ matrix.bin }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oa-info-${{ matrix.platform }}
+          path: dist/${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate latest.json manifest with SHA-256
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, datetime
+
+          tag = os.environ["TAG_NAME"]
+          version = tag.lstrip("vV")
+          repo = os.environ["REPO"]
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          platforms = {}
+          mapping = {
+              "windows-x86_64": "oa-info-windows-x86_64.zip",
+              "macos-aarch64": "oa-info-macos-aarch64.zip",
+              "macos-x86_64": "oa-info-macos-x86_64.zip",
+              "linux-x86_64": "oa-info-linux-x86_64.zip",
+          }
+          for key, filename in mapping.items():
+              path = os.path.join("release-assets", filename)
+              if os.path.exists(path):
+                  with open(path, "rb") as f:
+                      sha = hashlib.sha256(f.read()).hexdigest()
+                  platforms[key] = {
+                      "url": f"{base_url}/{filename}",
+                      "sha256": sha,
+                  }
+
+          manifest = {
+              "version": version,
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": f"oa-info {tag} 正式发布（支持 Windows / macOS / Linux）。",
+              "platforms": platforms,
+          }
+          with open(os.path.join("release-assets", "latest.json"), "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          PY
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.zip
+            release-assets/latest.json

@@ -1,0 +1,558 @@
+//! 补充 HAR（建模表单JS / 流程表单JS / 获取ecode）提取的只读查询函数与组合分析工具。
+//!
+//! 这些函数独立于 155 条静态目录，直接复用 [`OaClient`]（同源 Cookie jar + 脱敏日志）：
+//! - 建模表单 JS：`GET /api/formmode/exceldesign/getE9Srcipts?layoutid=<id>`（自动 Base64 解码 `scriptstr`）
+//! - 流程节点表单模式：`GET /api/workflow/nodeformedit/getModeInfo?workflowid=<wf>&nodeid=<node>&isMobile=false`
+//! - 流程表单 JS：`POST /api/workflow/wfexceldesign/doLoadDesigner`（如返回编码脚本则自动调用 `decode`）
+//! - ecode 文件夹/文件树/源码：`getFolders` / `tree` / `cloudstore/ecode/one` / `sysInfo`
+//! - 流程全景概览：`workflow_overview`（流程基本信息 + 表结构字段 + 节点列表 + 节点前/后附加操作）
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+use crate::error::{E9Error, Result};
+use crate::http::{OaClient, QUERY_REFERER};
+use crate::query::exec::{execute, ExecuteRequest};
+use crate::query::mask::mask_value;
+use crate::query::types::QueryOutcome;
+use crate::query::catalog::find;
+
+/// 获取建模表单指定布局的 JS 脚本（自动 Base64 解码 `scriptstr`）。
+///
+/// 来源：`建模表单JS.har` → `GET /api/formmode/exceldesign/getE9Srcipts?layoutid=<id>`。
+pub fn get_mode_form_js(client: &OaClient, layout_id: &str) -> Result<Value> {
+    let layout_id = layout_id.trim();
+    if layout_id.is_empty() {
+        return Err(E9Error::MissingParam("layoutid".to_string()));
+    }
+    let path = format!(
+        "/api/formmode/exceldesign/getE9Srcipts?layoutid={}&__random__={}",
+        url_encode(layout_id),
+        random_ts()
+    );
+    let mut raw = client.get_json_with_referer(&path, QUERY_REFERER)?;
+    let scriptstr = raw
+        .get("scriptstr")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let scripts_field = raw
+        .get("scripts")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let decoded_scriptstr = decode_base64_utf8(&scriptstr);
+    let decoded_scripts = if scripts_field.is_empty() {
+        String::new()
+    } else {
+        decode_base64_utf8(&scripts_field)
+    };
+    raw = mask_value(&raw);
+    Ok(json!({
+        "layoutid": layout_id,
+        "haveE8Script": raw.get("haveE8Script").cloned().unwrap_or(Value::Bool(false)),
+        "decoded_script": if !decoded_scriptstr.is_empty() { decoded_scriptstr } else { decoded_scripts },
+        "script_raw": scriptstr,
+        "style_raw": raw.get("stylestr").cloned().unwrap_or(Value::String(String::new())),
+        "raw": raw,
+    }))
+}
+
+/// 获取流程节点的表单显示模板信息（含 `formid`、`mode.modeid` 即 `layoutid` 等）。
+///
+/// 来源：`流程表单JS.har` → `GET /api/workflow/nodeformedit/getModeInfo?workflowid=<wf>&nodeid=<node>&isMobile=false`。
+pub fn get_workflow_node_mode_info(
+    client: &OaClient,
+    workflow_id: &str,
+    node_id: &str,
+) -> Result<Value> {
+    let workflow_id = workflow_id.trim();
+    let node_id = node_id.trim();
+    if workflow_id.is_empty() {
+        return Err(E9Error::MissingParam("workflowid".to_string()));
+    }
+    if node_id.is_empty() {
+        return Err(E9Error::MissingParam("nodeid".to_string()));
+    }
+    let path = format!(
+        "/api/workflow/nodeformedit/getModeInfo?workflowid={}&nodeid={}&isMobile=false&__random__={}",
+        url_encode(workflow_id),
+        url_encode(node_id),
+        random_ts()
+    );
+    let raw = client.get_json_with_referer(&path, QUERY_REFERER)?;
+    Ok(mask_value(&raw))
+}
+
+/// 解码流程表单设计器加密的 JS 字符串。
+///
+/// 来源：`流程表单JS.har` → `POST /api/workflow/wfexceldesign/decode`。
+pub fn decode_workflow_script(client: &OaClient, content: &str) -> Result<String> {
+    if content.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let resp = client.post_json_with_referer(
+        "/api/workflow/wfexceldesign/decode",
+        &[("content", content)],
+        QUERY_REFERER,
+    )?;
+    Ok(resp
+        .get("result")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string())
+}
+
+/// 获取流程指定节点表单模板的 JS 代码。
+///
+/// 若未传入 `layout_id` 或 `form_id`，会自动先调用 `getModeInfo` 解析。
+/// 若设计器返回加密的 `scripts` / `initscripts`，自动调用 `wfexceldesign/decode` 解码。
+pub fn get_workflow_form_js(
+    client: &OaClient,
+    workflow_id: &str,
+    node_id: &str,
+    form_id: Option<&str>,
+    layout_id: Option<&str>,
+    layout_type: &str,
+    is_bill: &str,
+) -> Result<Value> {
+    let workflow_id = workflow_id.trim();
+    let node_id = node_id.trim();
+    if workflow_id.is_empty() {
+        return Err(E9Error::MissingParam("workflowid".to_string()));
+    }
+    if node_id.is_empty() {
+        return Err(E9Error::MissingParam("nodeid".to_string()));
+    }
+
+    let mut resolved_form_id = form_id.unwrap_or("").trim().to_string();
+    let mut resolved_layout_id = layout_id.unwrap_or("").trim().to_string();
+    let mut mode_info_snapshot: Option<Value> = None;
+
+    if resolved_form_id.is_empty() || resolved_layout_id.is_empty() {
+        let info = get_workflow_node_mode_info(client, workflow_id, node_id)?;
+        if resolved_form_id.is_empty() {
+            if let Some(fid) = info.get("formid").and_then(value_to_string_opt) {
+                resolved_form_id = fid;
+            }
+        }
+        if resolved_layout_id.is_empty() {
+            // 常见位置：mode.modeid 或 layoutid
+            if let Some(lid) = info
+                .pointer("/mode/modeid")
+                .or_else(|| info.get("layoutid"))
+                .and_then(value_to_string_opt)
+            {
+                if lid != "-1" && lid != "0" {
+                    resolved_layout_id = lid;
+                }
+            }
+        }
+        mode_info_snapshot = Some(info);
+    }
+
+    if resolved_layout_id.is_empty() {
+        return Ok(json!({
+            "workflowid": workflow_id,
+            "nodeid": node_id,
+            "formid": resolved_form_id,
+            "layoutid": "",
+            "message": "该节点未配置自定义 HTML/Excel 模板（或 modeid 为 -1），请指定 layoutid 或检查 mode_info。",
+            "mode_info": mode_info_snapshot,
+        }));
+    }
+
+    let resp = client.post_json_with_referer(
+        "/api/workflow/wfexceldesign/doLoadDesigner",
+        &[
+            ("wfid", workflow_id),
+            ("nodeid", node_id),
+            ("formid", &resolved_form_id),
+            ("isbill", is_bill),
+            ("layouttype", layout_type),
+            ("layoutid", &resolved_layout_id),
+        ],
+        QUERY_REFERER,
+    )?;
+
+    let layout_info = resp.get("layoutInfo").cloned().unwrap_or(Value::Null);
+    let layout_name = layout_info
+        .get("layoutname")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let scripts_raw = layout_info
+        .get("scripts")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let initscripts_raw = layout_info
+        .get("initscripts")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let scripts_decoded = if !scripts_raw.is_empty() && !scripts_raw.contains("<script") {
+        decode_workflow_script(client, &scripts_raw).unwrap_or_else(|_| scripts_raw.clone())
+    } else {
+        scripts_raw.clone()
+    };
+
+    let initscripts_decoded = if !initscripts_raw.is_empty() && !initscripts_raw.contains("<script")
+    {
+        decode_workflow_script(client, &initscripts_raw)
+            .unwrap_or_else(|_| initscripts_raw.clone())
+    } else {
+        initscripts_raw.clone()
+    };
+
+    Ok(json!({
+        "workflowid": workflow_id,
+        "nodeid": node_id,
+        "formid": resolved_form_id,
+        "layoutid": resolved_layout_id,
+        "layoutname": layout_name,
+        "layouttype": layout_type,
+        "scripts": scripts_decoded,
+        "initscripts": initscripts_decoded,
+        "has_scripts": !scripts_decoded.trim().is_empty() || !initscripts_decoded.trim().is_empty(),
+    }))
+}
+
+/// 获取 ecode 根文件夹列表。
+///
+/// 来源：`获取ecode.har` → `GET /api/ecode/type/getFolders`。
+pub fn list_ecode_folders(client: &OaClient) -> Result<Value> {
+    let path = format!("/api/ecode/type/getFolders?timestamp={}", random_ts());
+    let raw = client.get_json_with_referer(&path, "/ecode/")?;
+    Ok(mask_value(&raw))
+}
+
+/// 获取 ecode 指定文件夹（或根）的文件树。
+///
+/// 来源：`获取ecode.har` → `GET /api/ecode/type/tree?folderId=<>&typeId=<>`。
+pub fn get_ecode_tree(client: &OaClient, folder_id: &str, type_id: &str) -> Result<Value> {
+    let path = format!(
+        "/api/ecode/type/tree?timestamp={}&folderId={}&typeId={}",
+        random_ts(),
+        url_encode(folder_id.trim()),
+        url_encode(type_id.trim())
+    );
+    let raw = client.get_json_with_referer(&path, "/ecode/")?;
+    Ok(mask_value(&raw))
+}
+
+/// 获取单个 ecode 文件的完整源码。
+///
+/// 来源：`获取ecode.har` → `GET /api/cloudstore/ecode/one?id=<file_id>`。
+pub fn get_ecode_file(client: &OaClient, file_id: &str) -> Result<Value> {
+    let file_id = file_id.trim();
+    if file_id.is_empty() {
+        return Err(E9Error::MissingParam("id".to_string()));
+    }
+    let path = format!(
+        "/api/cloudstore/ecode/one?timestamp={}&id={}",
+        random_ts(),
+        url_encode(file_id)
+    );
+    let raw = client.get_json_with_referer(&path, "/ecode/")?;
+    Ok(mask_value(&raw))
+}
+
+/// 获取 ecode 系统信息（版本号、调试状态、发行路径等）。
+///
+/// 来源：`获取ecode.har` → `GET /api/cloudstore/ecode/sysInfo`。
+pub fn get_ecode_sys_info(client: &OaClient) -> Result<Value> {
+    let path = format!("/api/cloudstore/ecode/sysInfo?timestamp={}", random_ts());
+    let raw = client.get_json_with_referer(&path, "/ecode/")?;
+    Ok(mask_value(&raw))
+}
+
+/// 直接获取节点前/后附加操作的真实挂载清单（从响应 `datas` 提取，过滤掉 80KB 的 `conditioninfo` 噪声）。
+///
+/// 来源：`流程-建模.har`：
+/// - `is_pre = true` → `POST /api/workflow/nodeSetting/addInOperate/getPreAddInOperateCondition` (`ispreoperator=1`)
+/// - `is_pre = false` → `POST /api/workflow/nodeSetting/addInOperate/getAddInOperateCondition` (`ispreoperator=0`)
+pub fn get_node_addin_actions(
+    client: &OaClient,
+    workflow_id: &str,
+    node_id: &str,
+    is_pre: bool,
+) -> Result<Value> {
+    let workflow_id = workflow_id.trim();
+    let node_id = node_id.trim();
+    if workflow_id.is_empty() {
+        return Err(E9Error::MissingParam("workflowId".to_string()));
+    }
+    if node_id.is_empty() {
+        return Err(E9Error::MissingParam("nodeid".to_string()));
+    }
+    let (path, ispre_val, timing) = if is_pre {
+        (
+            "/api/workflow/nodeSetting/addInOperate/getPreAddInOperateCondition",
+            "1",
+            "pre",
+        )
+    } else {
+        (
+            "/api/workflow/nodeSetting/addInOperate/getAddInOperateCondition",
+            "0",
+            "post",
+        )
+    };
+    let resp = client.post_json_with_referer(
+        path,
+        &[
+            ("workflowId", workflow_id),
+            ("nodeid", node_id),
+            ("ispreoperator", ispre_val),
+        ],
+        QUERY_REFERER,
+    )?;
+    let items: Vec<Value> = resp
+        .get("datas")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|row| {
+                    let action_id = row
+                        .get("actionId")
+                        .and_then(value_to_string_opt)
+                        .unwrap_or_default();
+                    let operate_name = row
+                        .get("operateName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let is_use = row
+                        .get("isUse")
+                        .and_then(value_to_string_opt)
+                        .unwrap_or_default();
+                    let interface_type = row
+                        .get("interfaceType")
+                        .and_then(value_to_string_opt)
+                        .unwrap_or_default();
+                    let row_id = row
+                        .get("id")
+                        .and_then(value_to_string_opt)
+                        .unwrap_or_default();
+                    let is_action = !action_id.is_empty() || row_id.starts_with("2_");
+                    let mut obj = json!({
+                        "id": row_id,
+                        "kind": if is_action { "action" } else { "field_assign" },
+                        "operateName": operate_name,
+                        "isUse": is_use,
+                        "enabled": is_use == "1",
+                    });
+                    if !action_id.is_empty() {
+                        obj["actionId"] = Value::String(action_id);
+                    }
+                    if !interface_type.is_empty() {
+                        obj["interfaceType"] = Value::String(interface_type);
+                    }
+                    obj
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let action_count = items
+        .iter()
+        .filter(|v| v.get("kind").and_then(Value::as_str) == Some("action"))
+        .count();
+    let field_assign_count = items.len().saturating_sub(action_count);
+
+    Ok(json!({
+        "workflow_id": workflow_id,
+        "node_id": node_id,
+        "timing": timing,
+        "total": items.len(),
+        "action_count": action_count,
+        "field_assign_count": field_assign_count,
+        "items": items,
+    }))
+}
+
+/// 流程全景概览：一次收集流程的基础信息、表结构（表单字段列表）、节点列表、
+/// 以及各节点挂载的节点前/后附加操作（含外部接口 Action 名称/ID 等）。
+///
+/// `include_node_actions` 控制是否逐个节点拉取前/后附加操作（节点较多时可按需开关）。
+pub fn workflow_overview(
+    client: &OaClient,
+    workflow_id: &str,
+    include_node_actions: bool,
+) -> Result<Value> {
+    let workflow_id = workflow_id.trim();
+    if workflow_id.is_empty() {
+        return Err(E9Error::MissingParam("workflowId".to_string()));
+    }
+
+    // 1. 基础信息（wf.path.layout / wf.path.baseinfo.cond / wf.path.init）
+    let base_info = run_catalog_safe(client, "wf.path.layout", &[("workflowId", workflow_id)]);
+    let wf_base_cond =
+        run_catalog_safe(client, "wf.path.baseinfo.cond", &[("workflowId", workflow_id)]);
+    let wf_init = run_catalog_safe(client, "wf.path.init", &[("workflowId", workflow_id)]);
+
+    // 尝试提取 formId 和 isBill
+    let mut form_id = String::new();
+    let mut is_bill = "1".to_string();
+    for info in [base_info.as_ref(), wf_base_cond.as_ref(), wf_init.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if form_id.is_empty() {
+            if let Some(fid) = find_key_value(&info.raw, &["formid", "formId", "wfFormId"]) {
+                form_id = fid;
+            }
+        }
+        if let Some(ib) = find_key_value(&info.raw, &["isbill", "isBill"]) {
+            is_bill = ib;
+        }
+    }
+
+    // 2. 表单字段列表（表结构）
+    let form_fields = if !form_id.is_empty() {
+        run_catalog_safe(
+            client,
+            "wf.form.fields",
+            &[
+                ("formId", form_id.as_str()),
+                ("isBill", is_bill.as_str()),
+                ("workflowId", workflow_id),
+            ],
+        )
+    } else {
+        None
+    };
+
+    // 3. 节点列表
+    let nodes_outcome = run_catalog_safe(client, "wf.node.list", &[("workflowId", workflow_id)]);
+    let mut nodes_json = Vec::new();
+    if let Some(outcome) = nodes_outcome.as_ref() {
+        for row in &outcome.rows {
+            let node_id =
+                find_key_value(&row.raw, &["id", "nodeid", "nodeId"]).unwrap_or_default();
+            let mut node_obj = json!({
+                "node_id": node_id,
+                "cells": row.cells,
+                "raw": row.raw,
+            });
+            if include_node_actions && !node_id.is_empty() {
+                let pre = get_node_addin_actions(client, workflow_id, &node_id, true).ok();
+                let post = get_node_addin_actions(client, workflow_id, &node_id, false).ok();
+                if let Some(obj) = node_obj.as_object_mut() {
+                    obj.insert(
+                        "pre_actions".to_string(),
+                        pre.unwrap_or(Value::Null),
+                    );
+                    obj.insert(
+                        "post_actions".to_string(),
+                        post.unwrap_or(Value::Null),
+                    );
+                }
+            }
+            nodes_json.push(node_obj);
+        }
+    }
+
+    // 4. 流程级附加操作概览（Action 外部接口条件）与流程图 XML / 节点编辑列表
+    let action_set = run_catalog_safe(client, "wf.node.action.cond", &[("workflowId", workflow_id)]);
+    let workflow_xml = run_catalog_safe(client, "wf.path.xml", &[("workflowId", workflow_id)]);
+    let edit_nodes = run_catalog_safe(client, "wf.node.edit.list", &[("workflowId", workflow_id)]);
+
+    Ok(json!({
+        "workflow_id": workflow_id,
+        "form_id": form_id,
+        "is_bill": is_bill,
+        "base_info": base_info.map(|o| o.raw),
+        "form_fields": form_fields.map(|o| json!({
+            "total": o.total,
+            "columns": o.columns.into_iter().map(|c| json!({"key": c.key, "label": c.title})).collect::<Vec<_>>(),
+            "fields": o.rows.into_iter().map(|r| r.raw).collect::<Vec<_>>(),
+        })),
+        "nodes_count": nodes_json.len(),
+        "nodes": nodes_json,
+        "edit_nodes": edit_nodes.map(|o| o.raw),
+        "workflow_xml": workflow_xml.map(|o| o.raw),
+        "action_set": action_set.map(|o| o.raw),
+        "hint": "nodes[].pre_actions 与 nodes[].post_actions 已直接区分节点前/节点后挂载的附加操作（含 actionId、operateName、enabled 与 field_assign/action 分类）。若需查看某 Action 的 Java 类名与参数，可调用 e9_query(query_id=\"wf.node.action.form\", params={\"actionid\":\"<actionId>\",\"from\":\"wf\"})。",
+    }))
+}
+
+fn run_catalog_safe(
+    client: &OaClient,
+    item_id: &str,
+    filters: &[(&str, &str)],
+) -> Option<QueryOutcome> {
+    let item = find(item_id)?;
+    let filter_vec: Vec<(String, String)> = filters
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    let req = ExecuteRequest {
+        item,
+        filters: &filter_vec,
+        page: 1,
+        page_size: Some(200),
+        data_key: None,
+    };
+    execute(client, &req).ok()
+}
+
+fn decode_base64_utf8(input: &str) -> String {
+    let cleaned = input.trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    match BASE64.decode(cleaned.as_bytes()) {
+        Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|_| cleaned.to_string()),
+        Err(_) => cleaned.to_string(),
+    }
+}
+
+fn value_to_string_opt(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn find_key_value(value: &Value, keys: &[&str]) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for k in keys {
+                if let Some(v) = map.get(*k).and_then(value_to_string_opt) {
+                    return Some(v);
+                }
+            }
+            for v in map.values() {
+                if let Some(found) = find_key_value(v, keys) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if let Some(found) = find_key_value(v, keys) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn url_encode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+fn random_ts() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}

@@ -1,0 +1,335 @@
+{
+  "task_id": "e9-login-v1",
+  "task_slug": "e9-login-v1",
+  "artifacts_dir": "E:/WorkSpace/Rust/e9-info/artifacts/e9-login-v1",
+  "size_class": "medium",
+  "run_mode": "manual",
+  "current_stage": "summary",
+  "last_event": "workflow_completed",
+  "next_target": "main",
+  "last_error": null,
+  "created_at": "2026-12-25T11:25:00+08:00",
+  "updated_at": "2026-12-25T13:32:42+08:00",
+  "rules_loaded": {
+    "architect": ["global", "architect"],
+    "developer": ["global", "developer", "lang-rust-google-style", "security-no-credentials"],
+    "code-reviewer": ["global", "code-review", "sql-standard", "lang-golang"],
+    "test-engineer": ["global", "tester", "lang-rust-google-style", "security-no-credentials"],
+    "knowledge-engineer": ["global", "knowledge-engineer"],
+    "leader": ["global", "leader"]
+  },
+  "stages": {
+    "TASK-01": {
+      "status": "completed",
+      "owner": "main",
+      "started_at": "2026-12-25T11:00:00+08:00",
+      "completed_at": "2026-12-25T11:25:00+08:00",
+      "artifact_path": "01-requirement/requirement-report.md",
+      "self_check": {
+        "requirement_clear": true,
+        "scope_bounded": true,
+        "user_confirmed": true,
+        "acceptance_defined": true,
+        "notes": "grilling 两轮澄清，设计树全部走完，用户回复'开始'确认定案；协议规格经两份 HAR + 只读探测 + 参考实现三方交叉验证"
+      }
+    },
+    "TASK-02": {
+      "status": "completed",
+      "owner": "architect",
+      "started_at": "2026-12-25T11:28:30+08:00",
+      "completed_at": "2026-12-25T11:40:08+08:00",
+      "artifact_path": "E:/WorkSpace/Rust/e9-info/artifacts/e9-login-v1/02-design/tech-design.md",
+      "execution_plan_path": "E:/WorkSpace/Rust/e9-info/artifacts/e9-login-v1/02-design/execution-plan.md",
+      "self_check": {
+        "read_requirement_report": true,
+        "read_protocol_spec_har_findings": true,
+        "read_reference_implementation": true,
+        "read_gpui_research": true,
+        "crate_versions_verified_online": true,
+        "design_granularity_function_level": true,
+        "execution_plan_parallel_tasks_yaml": true,
+        "acceptance_covers_requirement_section7": true,
+        "whitelist_mutually_exclusive": true,
+        "pt_count_within_limit": true,
+        "pseudocode_min_5_lines": true,
+        "api_docs_pt_not_applicable": true,
+        "no_write_to_04e2e_05knowledge": true,
+        "notes": "crates.io API + docs.rs 当日在线复核：gpui 0.3.0 / gpui-kit 1.1.0（钉 gpui =0.3.0）/ reqwest 0.13.5（default-tls 已为 rustls）/ rsa 0.10.0（PublicKey::pkcs1v15_encrypt 新 API）/ keyring 4.2.0（v1 feature）/ cookie_store 0.22.1 等；自检脚本校验 6 PT、31 条白名单路径全局互斥、pseudocode 16/15/19/16/18/11 行；§7 全部 11 项验收已映射到 PT acceptance + E2E 人工门禁"
+      }
+    },
+    "TASK-03": {
+      "status": "completed",
+      "owner": "developer",
+      "started_at": "2026-12-25T12:45:20+08:00",
+      "completed_at": "2026-12-25T12:49:12+08:00",
+      "artifact_path": "E:/WorkSpace/Rust/e9-info/artifacts/e9-login-v1/03-code/change-report.md",
+      "api_docs_generated": false,
+      "self_check": {
+        "spike_gate_passed": true,
+        "spike_note": "D1 互操作/验证码渲染刷新/keyring 往返/rustls-aws-lc-rs TLS 栈/TOFU 捕获/中文渲染全部 Windows 实测 PASS；中文 IME 输入为人工门禁（锁屏无法自动输入）；release stripped spike 15.3MiB / 主应用 16.0MiB（≤30MB）；无需 D1-B/ring 降级",
+        "compile_check_workspace": "pass",
+        "clippy_workspace": "pass_zero_warnings",
+        "build_release_windows": "pass_16.0MiB",
+        "rustfmt": "pass",
+        "release_startup_smoke": "pass",
+        "cross_compile_mac_linux": "blocked_no_cross_c_toolchain_CI_covers",
+        "acceptance_total": 43,
+        "acceptance_pass": 38,
+        "acceptance_not_run": 5,
+        "acceptance_fail": 0,
+        "not_run_items": "中文IME×2/Cookie运行时往返/RSA逐字节等价/环境会话运行时交互——归 TASK-04 单测或 E2E 人工门禁",
+        "whitelist_boundary": "pass_no_violation",
+        "stage_dir_ownership": "pass_no_04e2e_05knowledge",
+        "security": "pass_credentials_keyring_only_zero_credential_logs_tls_strict_tofu_rsa_no_plaintext_fallback",
+        "cr001_fix": "run_env_core 统一陈旧性守卫（会话归位后、on_done 前：env_id==active_env 或 __config__ 才应用 UI）；配置管理流（环境编辑保存/删除确认）经 run_env_core_always 豁免（其 on_done 须无条件应用 config，内部已按 active_env 守卫表单改写）；busy 入口拦截未动",
+        "cr003_fix": "env_view.rs:171 地址提示改为『仅支持 http(s):// 地址，可含子路径；不能包含账号、查询参数或锚点』，与偏差#6/validate_base_url 一致",
+        "fix_round_gates": "2026-12-25 重跑全过：cargo check --workspace / clippy --workspace -D warnings（0 警告）/ build --release Windows（16,803,328 B ≈16.0MiB）/ rustfmt --check 全部 crates rs",
+        "fix_round_files": "crates/e9-app/src/app_state.rs + crates/e9-app/src/ui/env_view.rs（2 文件，均在 PT-05 whitelist，无越界）",
+        "notes": "6 PT 全落地（PT-01 主 developer 亲自 spike，PT-02~06 sub-developer 并行）；34 文件全在 whitelist 并集；15 项最小必要偏差记录于 change-report §八；mac/Linux 交叉编译本机 blocked（aws-lc-sys 需交叉 C 工具链），CI 三端矩阵为验证路径。2026-12-25 修复轮：CR-001(P1)+CR-003(P2) 已修，其余 P2 不动，详见 change-report §十；CR-001 回归场景归 TASK-04/E2E（§九.8）"
+      }
+    },
+    "CODE-REVIEW": {
+      "status": "completed",
+      "owner": "code-reviewer",
+      "started_at": "2026-12-25T12:50:54+08:00",
+      "completed_at": "2026-12-25T12:53:45+08:00",
+      "artifact_path": "E:/WorkSpace/Rust/e9-info/artifacts/e9-login-v1/03-code/review-report.md",
+      "review_result": "passed",
+      "retry_count": 1,
+      "review_comment": "复审 PASSED：P0=0/P1=0/新增P2=0。CR-001 闭合——run_env_core_inner 守卫（stale=guard_stale && env_id!=__config__ && active_env!=env_id）位于会话归位 map+busy_envs.remove 之后、on_done 之前；11 调用点核实 9 守卫（persist_config __config__ 豁免 + startup/tls_capture/trust_confirm/prepare/submit/plaintext_confirm/logout/session_expired 8 会话流）+2 always。跨环境密码预填/验证码/mode 污染路径独立重放确认切断。always 必要偏差安全：on_env_editor_save（is_active@1171/becomes_active@1164 守卫）与 on_delete_confirm（active_env@1240 守卫）config 无条件应用正确，共享会话态写入均守卫；唯一未守卫 delete 失败 notice 为全局非敏感操作告知（同 __config__ 模式），非 CR-001 类。无回归：__config__ 豁免/同环境回调/冷却 ticker/busy 入口（#14 维持）/会话状态 work 内完成均核实；两窄窗口 fail-safe 如实备注。CR-003 闭合（env_view.rs:171 与建议逐字一致）；config.rs:126 残留文案裁量为最低优先级 P2 可选。R6 43/43 无 FAIL、5 not-run 合理；门禁佐证 exe 16,803,328B mtime 晚于源文件；修复轮仅 2 文件均 PT-05 whitelist 无越界。遗留 P2 观察项 5（CR-002/004/005/006 未动 + config.rs:126）均可选不阻断。放行 TASK-04。",
+      "self_check": {
+        "cr001_closed": true,
+        "guard_position_verified": "after_session_reinsert_and_busy_remove_before_on_done",
+        "call_sites_enumerated": "11_total_9_guarded_2_always",
+        "cross_env_pollution_severed": "password_prefill_captcha_mode_replayed_independent",
+        "always_deviation_safe": "editor_save_is_active_1171_delete_confirm_active_env_1240_guarded_config_unconditional_correct",
+        "unguarded_delete_notice_judged": "global_nonsensitive_operation_notice_same_as_config_pattern_not_cr001_class",
+        "no_regression": "config_exempt_same_env_callbacks_cooldown_ticker_busy_entry_14_session_state_in_work_all_verified",
+        "narrow_windows_fail_safe": "trust_confirm_fingerprint_disk_saved_submit_login_id_writeback_deferred_both_documented",
+        "cr003_closed": "env_view_171_verbatim_match",
+        "config_rs_126_residual": "p2_optional_lowest_priority_not_blocking",
+        "acceptance_completeness_r6": "pass_43_of_43_no_fail_not_run_5_reasonable",
+        "fix_round_gates_corroborated": "exe_16803328B_mtime_after_source_edits_check_clippy_rustfmt_developer_reported",
+        "fix_round_boundary": "pass_2_files_both_pt05_whitelist_no_violation",
+        "api_docs_check": "not_applicable_pure_http_client",
+        "remaining_p2_not_worsened": "cr002_secrets_delete_cr004_tls_unreachable_cr005_config_dual_channel_cr006_http_body_all_unchanged",
+        "independent_judgment": true,
+        "no_code_modified_no_tests_run": true,
+        "p0_count": 0,
+        "p1_count": 0,
+        "p2_new_count": 0,
+        "p2_remaining_observations": 5
+      }
+    },
+    "TASK-04": {
+      "status": "completed",
+      "owner": "test-engineer",
+      "started_at": "2026-12-25T13:05:00+08:00",
+      "completed_at": "2026-12-25T13:25:00+08:00",
+      "artifact_path": "E:/WorkSpace/Rust/e9-info/artifacts/e9-login-v1/04-e2e/test-report.md",
+      "self_check": {
+        "test_system_discovered": "no_existing_tests_standard_cargo_test_no_new_framework",
+        "new_test_files": 13,
+        "modified_test_support_only": "e9-core Cargo.toml dev-dep getrandom(already in tree) + app_state.rs 4-line cfg(test) module decl + Cargo.lock tool-generated",
+        "production_code_unchanged": true,
+        "cases_total": 100,
+        "passed": 99,
+        "failed": 0,
+        "blocked_scenarios": "CR-001 UI bridge runtime regression (GPUI Context needed, no safe seam) -> E2E #12 manual; 10min natural expiry time-gated -> rebuild equivalence + E2E #3; config.json atomic write/corrupt rebuild no path-injection seam -> E2E #6",
+        "not_run_manual_gates": "E2E #1-#12 (real servers/credentials/IME/self-signed env/CI not pushed)",
+        "ignored_diagnostic": "keyring_stress_probe (O-1 evidence, #[ignore])",
+        "commands_executed": "cargo test -p e9-core / -p e9-app / --workspace --no-fail-fast; cargo check --workspace; cargo clippy --workspace --all-targets -D warnings (0 warnings); rustfmt --check; cargo build --release (16,803,328 B identical to fix-round gate)",
+        "rsa_equivalence_semantics": "decrypt_equivalence_plus_structural_equivalence_per_reviewer (PKCS1v15 random padding, not byte-for-byte)",
+        "cr001_regression": "core invariants passed (session isolation/logout/401 state in core calls); UI guard runtime blocked->E2E #12 three scenarios; reviewer static replay already closed",
+        "no_real_server_traffic": "all mocks local; no password submitted anywhere; no wrong-password probing",
+        "production_defects_found": 0,
+        "observations": "O-1 Windows credential manager concurrent visibility misses (backend quirk, fail-safe, tests serialized via keyring_guard; related CR-002 P2); O-2 cookie_store pretty JSON/HttpOnly in raw_cookie; O-3 reference semantics locked by tests",
+        "data_isolation": "unique env ids + cleanup; runtime-generated RSA/TLS keys memory-only; fixtures no credentials",
+        "stage_dir_ownership": "04-e2e only (test-report/added-cases/e2e-checklist)",
+        "notes": "必需自动化测试全过、无关键阻塞（人工门禁为设计内后续步骤，派发指令明示 CR-001 可 blocked/manual 归 E2E）；放行 TASK-05"
+      }
+    },
+    "TASK-05": {
+      "status": "completed",
+      "owner": "knowledge-engineer",
+      "started_at": "2026-12-25T13:25:02+08:00",
+      "completed_at": "2026-12-25T13:28:04+08:00",
+      "artifact_path": "E:/WorkSpace/Rust/e9-info/artifacts/knowledge/e9-login-v1.md",
+      "self_check": {
+        "skill_invoked": "knowledge-distillation（Skill 工具调用，完整执行信息收集→筛选提炼→分类组织→结构化输出→质量自检）",
+        "sources_read": "12 份全流程产物：requirement-report / tech-design / execution-plan / change-report（含§十修复轮）/ review-report（含复审）/ spike-findings-draft / test-report / added-cases / e2e-checklist / har-findings / gpui-research / spike README",
+        "dedup_check": "artifacts/knowledge/ 目录不存在（ls 核实）→ 首次沉淀新建文件，零重复、零删改",
+        "output": "新建 knowledge/e9-login-v1.md：1 章节 × 5 分类（业务知识 8 / 技术决策 6 / 改造模式 6 / 踩坑记录 11 / 流程改进 6）= 37 条",
+        "quality_criteria": "逐条满足可复用+具体明确（含模块/函数/配置/版本/错误现象/解决方式）+结论导向+精简 1-3 句；无大段复制",
+        "coverage": "派发提炼重点全覆盖：E9 协议链路/RSA 变换/13 字段/会话 Cookie/护栏/重定向/isEnableRandomCode 澄清、GPUI×reqwest 互操作、gpui-kit 实际 API 事实、CR-001 守卫模式（含 always 豁免分层）、rustls 握手期固定+TOFU、RSA 测试口径、NASM/keyring/cookie_store/交叉工具链、O-1 观察项、grilling/人工门禁/spike 先行流程经验",
+        "append_only": true,
+        "front_matter_g6": "task_id/stage=TASK-05/author=知识沉淀师/date/run_mode=manual",
+        "no_stage_artifact_modified": true,
+        "no_code_modified": true,
+        "rules_audit": "rules_loaded.knowledge-engineer=[global, knowledge-engineer] 已写入",
+        "notes": "追加不覆盖：后续同 slug 打回重做再沉淀时仅追加新章节；放行 leader 最终汇总"
+      }
+    }
+  },
+  "decisions": [
+    {
+      "at": "2026-12-25T11:25:00+08:00",
+      "kind": "process",
+      "by": "main",
+      "decision": "TASK-01 需求澄清以用户显式调用的 mattpocock-skills:grilling 完成（两轮、全分支、用户确认定案），替代 superpowers:brainstorming；用户显式技能选择优先"
+    },
+    {
+      "at": "2026-12-25T11:25:00+08:00",
+      "kind": "process",
+      "by": "main",
+      "decision": "项目无 .claude/assets/devflow.defaults.yaml 与既有 workflow-state.json，由主线程引导初始化：ARTIFACTS_ROOT 取项目内 artifacts/，task_slug=e9-login-v1；按 G4 无法确认配置时回退人工模式（run_mode=manual），方案/代码门禁均需用户过目"
+    },
+    {
+      "at": "2026-12-25T11:25:00+08:00",
+      "kind": "process",
+      "by": "main",
+      "decision": "G7 角色映射：本环境无 explorer/worker 类型，TASK-02 使用语义对应的 devflow-architect 代理类型派发"
+    },
+    {
+      "at": "2026-12-25T11:25:00+08:00",
+      "kind": "scope",
+      "by": "main",
+      "decision": "本应用为纯 HTTP 客户端，不新增/修改对外 HTTP API 接口，architect Rule 5 的 api-docs.md 子任务不适用；登录协议规格以 analysis/har-findings.md 为权威参考"
+    },
+    {
+      "at": "2026-12-25T11:40:08+08:00",
+      "kind": "design",
+      "by": "architect",
+      "decision": "异步互操作采用 reqwest::blocking 跑在 GPUI BackgroundExecutor（应用代码零 tokio，blocking Client 内部自管 runtime 线程）；PT-01 spike 先行实测，失败降级专用 tokio 线程+channel 并回报修订"
+    },
+    {
+      "at": "2026-12-25T11:40:08+08:00",
+      "kind": "design",
+      "by": "architect",
+      "decision": "TLS 指纹信任用 rustls 自定义 ServerCertVerifier 在握手期校验（reqwest 0.13 默认已是 rustls+aws-lc-rs+platform-verifier）；TOFU 用捕获即中止探针抓叶子证书，零应用数据外发；拒绝 danger_accept_invalid_certs+应用层校验（请求已发出后才校验，密码可能已经过中间人）"
+    },
+    {
+      "at": "2026-12-25T11:40:08+08:00",
+      "kind": "design",
+      "by": "architect",
+      "decision": "退出登录同时删除钥匙串两条条目（密码+Cookie），否则无验证码环境重启即静默自动登录，无法满足验收『退出后再启动回到登录态』；删除环境 likewise"
+    },
+    {
+      "at": "2026-12-25T11:40:08+08:00",
+      "kind": "design",
+      "by": "architect",
+      "decision": "失败护栏桌面化：5 次失败→锁定 10 分钟（镜像参考 pending 10min 语义），冷却结束重建引擎计数归零，成功立即归零；checkLogin 表单实为 13 字段（需求报告『12』为笔误，以规格/参考实现为准）；checkLogout 参数 HAR 未覆盖，best-effort 设计待 E2E 核实"
+    },
+    {
+      "at": "2026-12-25T11:40:08+08:00",
+      "kind": "design",
+      "by": "architect",
+      "decision": "workspace 双 crate（e9-core 协议层无 GUI 依赖 + e9-app GPUI）；版本当日在线复核钉定：gpui-kit =1.1.0（钉 gpui =0.3.0/gpui_platform =0.3.0）、reqwest 0.13.5、rsa 0.10.0（PublicKey::from_public_key_der + pkcs1v15_encrypt）、keyring 4.2.0（default v1）、cookie_store 0.22.1（关 public_suffix）；release profile lto=fat/opt-z/strip，不设 panic=abort（GPUI 稳定性优先）"
+    },
+    {
+      "at": "2026-12-25T11:45:00+08:00",
+      "kind": "gate",
+      "by": "main",
+      "decision": "人工模式方案门禁：主线程逐项审核 tech-design/execution-plan 通过（协议保真/函数级/格式合规/§7 验收全覆盖），用户回复『开始』批准，路由 developer 执行 TASK-03；PT-01 spike 为风险门禁，失败须回报修订不擅自换框架"
+    },
+    {
+      "at": "2026-12-25T12:33:11+08:00",
+      "kind": "design",
+      "by": "developer",
+      "decision": "PT-01 spike 风险门禁通过（Windows 实测）：D1 reqwest::blocking×GPUI BackgroundExecutor 互操作、验证码 JPEG 渲染+刷新、keyring 往返、rustls/aws-lc-rs TLS 栈、TOFU 捕获、中文渲染全部 PASS；无需 D1-B/ring 降级。release stripped 主应用 16.0MiB（≤30MB 目标）。中文 IME 输入为人工门禁（验证时会话锁屏）。钉死 API：组件名 Input（非 TextInput）、reqwest form 独立 feature、rustls-platform-verifier Verifier::new(provider)、wayland/x11 非互斥"
+    },
+    {
+      "at": "2026-12-25T12:33:11+08:00",
+      "kind": "design",
+      "by": "developer",
+      "decision": "实现偏差（最小必要，详见 change-report §八）：startup_check 返回 (Option<EnvSession>,StartupOutcome) 以交回持有 pending setting 的引擎（NeedCaptcha 闭环必需）；补充 EnvSession::rebuild_client / OaClient::with_client+base()；cookie_store 用 serde::json 新 API（旧 save_json 弃用，导出含会话级 Cookie 否则 B+C 失效）；e9-core 移除未用 image/uuid 依赖；UI 按钮组/自绘遮罩替代 select/dialog 组件"
+    },
+    {
+      "at": "2026-12-25T12:33:11+08:00",
+      "kind": "process",
+      "by": "developer",
+      "decision": "mac/Linux 本机 cargo check --target blocked：aws-lc-sys（native C）即使 check 也需目标平台 C 工具链，本机 Windows 无交叉 cc/gcc（可复现证据 change-report §六）。验证路径=CI 三端矩阵（build.yml 已就位，push 后实机构建）+ 用户实机（明示除外）；Windows 优先平台已全链路实测。非代码缺陷，不阻断 TASK-03；可选 cargo-zigbuild 后续补齐"
+    },
+    {
+      "at": "2026-12-25T12:42:10+08:00",
+      "kind": "CODE-REVIEW_review",
+      "by": "code-reviewer",
+      "decision": "CODE-REVIEW FAILED（P0=0/P1=1/P2=5）打回 developer。唯一 P1=CR-001：app_state.rs run_env_core 的 on_done 缺活动环境陈旧性守卫，在途操作期间切换环境（login_view 环境按钮 busy 未禁用 + on_env_switch 仅查目标 busy）致旧环境 startup/prepare/submit 结果污染共享 login_form/mode，最严重为跨环境密码预填可致 A 环境保存密码提交到 B 服务器；修复=on_done 统一 active_env 守卫（__config__ 豁免）或 busy 期间禁止切换。前置硬校验全过；R6 43/43 无 FAIL、5 项 not-run 合理归 TASK-04/E2E；15 项偏差全部接受；安全/协议保真独立复核全过；布局偏移判定为锁屏 PrintWindow/DWM/DPI 截图伪影（居中代码正确，几何反推视口≈1470px vs 捕获 1124px），留 E2E 实机目视确认。P2 五项可选：keyring 删除失败静默 Ok、UI 地址文案与 path 允许矛盾、CapturingVerifier unreachable!、配置双通道并发、JSON body 无上限。另致 TASK-04：RSA『逐字节等价』须执行为解密等价+结构等价（PKCS1v15 加密填充随机，密文不可能逐字节相同）。详见 03-code/review-report.md"
+    },
+    {
+      "at": "2026-12-25T12:49:12+08:00",
+      "kind": "TASK-03_fix",
+      "by": "developer",
+      "decision": "CR-001(P1) 已修：run_env_core 统一陈旧性守卫（reviewer 建议 1）——会话归位 map + busy_envs.remove 后、on_done 前，仅 env_id==active_env 或 __config__ 才应用 UI，陈旧跳过（与冷却 ticker 守卫模式一致）。必要偏差：逐调用点核实发现 on_env_editor_save/on_delete_confirm 两个配置管理流的 on_done 须无条件应用 config/关闭编辑器（编辑/删除非活动环境时 env_id != active_env），统一守卫会致内存 config 与磁盘脱节/编辑器卡死，故经新增私有 run_env_core_always 豁免（二者回调内部已按 active_env 守卫表单改写，无 CR-001 风险）；其余 9 调用点统一守卫，busy 入口拦截未动（#14 结论维持）。回归核对：__config__ 豁免生效/同环境回调照常/冷却 ticker 未动/会话状态（logout account 清空、submit 成功 account+钥匙串）均在 work 内完成不丢失；窄窗口 fail-safe 备注见 change-report §十.2。顺修 CR-003(P2)：env_view.rs:171 地址提示与 validate_base_url（允许 path）一致。其余 P2 不动。门禁重跑全过：check/clippy -D warnings 0 警告/build --release 16,803,328B/rustfmt。变更仅 2 文件（PT-05 whitelist 内）。API 文档无需变更（无对外 API）。详见 change-report §十"
+    },
+    {
+      "at": "2026-12-25T12:53:45+08:00",
+      "kind": "CODE-REVIEW_review",
+      "by": "code-reviewer",
+      "decision": "CODE-REVIEW 复审 PASSED（P0=0/P1=0/新增P2=0）放行 TASK-04。CR-001 闭合：run_env_core_inner（app_state.rs:330-368）守卫 stale=guard_stale && env_id!=__config__ && active_env!=env_id 严格位于会话归位 map+busy_envs.remove 之后、on_done 之前；grep 枚举 11 调用点=9 守卫（persist_config __config__ 豁免 + startup/tls_capture/trust_confirm/prepare/submit/plaintext_confirm/logout/session_expired 8 会话流）+2 always，无遗漏；独立重放 A 在途切 B 场景确认 A 钥匙串密码不写入 B 表单、验证码/mode 污染切断。always 必要偏差安全：on_env_editor_save 共享态写入由 is_active@1171/becomes_active@1164 守卫、on_delete_confirm 由 active_env@1240 守卫，config 无条件应用正确（豁免目的）；唯一未守卫的 delete 失败 notice@1237 为全局非敏感操作告知（E9Error 固定文案，同已接受 persist_config __config__ 模式），非 CR-001 类会话态污染，判可接受。无回归：__config__ 豁免/同环境回调/冷却 ticker（965-1005 未动）/busy 入口（338-342 未动，#14 维持）/会话状态均在 work 闭包完成（logout 893/submit 748-751/401 950）陈旧跳过不丢失；两窄窗口（trust_confirm 指纹已落盘内存滞后→fail-safe 回 Strict、submit login_id 回写延后）均 fail-safe 且 §10.2 如实备注。CR-003 闭合（env_view.rs:171 与建议逐字一致）；config.rs:126 错误文案残留裁量为最低优先级 P2 可选不阻断。R6 43/43（execution-plan awk 计数 7+6+8+8+9+5）无 FAIL、5 not-run 合理归 TASK-04/E2E；门禁佐证 target/release/e9-info.exe 实测 16,803,328B 与 §10.4 逐字节一致、mtime 12:48:11 晚于源文件 12:45:47/48 证明修复后构建；find 核实修复轮仅 2 .rs 变更均 PT-05 whitelist 无越界。遗留 P2 观察项 5（CR-002 secrets delete 静默 Ok/CR-004 tls unreachable!/CR-005 config 双通道/CR-006 http body 无上限 均未动未恶化 + config.rs:126 残留）全部可选不阻断。致 TASK-04：优先 §九.8 在途切换环境回归场景 + RSA 解密等价/结构等价（非逐字节）+ Cookie 往返/护栏/重定向/pin 不匹配运行时单测。详见 03-code/review-report.md 复审节"
+    },
+    {
+      "at": "2026-12-25T13:25:00+08:00",
+      "kind": "TASK-04_test",
+      "by": "test-engineer",
+      "decision": "TASK-04 完成：新增 13 个测试/测试支持文件（e9-core 集成测试 11 文件 + fixture + e9-app inline 纯逻辑测试），99 passed / 0 failed / 1 ignored 诊断探针；cargo test --workspace / check / clippy --all-targets -D warnings（0 警告）/ rustfmt / build --release（16,803,328 B 与修复轮一致）全过。RSA 按复审口径执行为解密等价+结构等价（测试密钥运行时生成）。change-report 5 项 not-run 闭合 2（Cookie 往返/RSA 等价）、环境会话 core 层 passed、IME×2 仍人工。CR-001：core 会话隔离不变量 passed；UI 桥接守卫需 GPUI 运行时、无安全生产缝（不改生产代码），blocked 归 E2E #12 人工三场景（派发指令明示路径；reviewer 静态重放已闭合）。真实服务器 E2E #1-#12 全部 not-run 人工门禁（凭证运行时输入；未向真实服务器发任何请求/未提交任何密码）。观察项 O-1：Windows 凭据管理器并发可见性缺失（直压探针 get_miss=4/del_miss=15、零 API 错误；非 e9-core 逻辑缺陷，生产顺序操作 fail-safe，关联 CR-002 P2；测试 keyring_guard 串行化）。未发现生产缺陷，不打回 developer。修改仅测试支持（e9-core dev-dep getrandom 已在树 + app_state.rs 4 行 cfg(test) 声明），生产逻辑零改动。产物 04-e2e/{test-report,added-cases,e2e-checklist}.md。放行 TASK-05 knowledge-engineer"
+    },
+    {
+      "at": "2026-12-25T13:28:04+08:00",
+      "kind": "TASK-05_knowledge",
+      "by": "knowledge-engineer",
+      "decision": "TASK-05 完成：经 knowledge-distillation skill（Rule 1 必经，未手写替代）从 12 份全流程产物提炼 37 条可复用知识，新建 E:/WorkSpace/Rust/e9-info/artifacts/knowledge/e9-login-v1.md（1 章节×5 分类：业务知识 8 条 E9 登录协议事实 / 技术决策 6 条 D1 互操作·D2 握手期指纹·D4 双条目删除·双 crate·版本钉定·体积 profile / 改造模式 6 条 CR-001 陈旧回调守卫+always 豁免分层·work 闭包会话态·明文双层兜底·mock 注入+零依赖真实握手·RSA 解密等价口径 / 踩坑记录 11 条 gpui-kit Input·BGRA·字体回退·x11/wayland 共存·reqwest form feature·NASM·cookie_store 会话级导出·keyring O-1·rustls verifier·rsa 0.10 API·锁屏截图伪影 / 流程改进 6 条 spike 先行·grilling 澄清·验收三态·不可测项处置·修复轮最小化·凭证纪律）。重复检测：knowledge/ 目录原不存在，首次沉淀零重复；追加不覆盖，未删改任何已有条目/阶段产物/代码。G6 front matter 齐全。current_stage=TASK-05，last_event=TASK-05_completed，next_target=leader，放行最终汇总"
+    },
+    {
+      "at": "2026-12-25T13:32:42+08:00",
+      "kind": "TASK-02_review",
+      "by": "leader",
+      "decision": "门禁他审通过（独立静态核验，不采纳 self_check）。硬门禁全过：①函数级粒度——tech-design §5.1-5.12 含完整函数签名/判定表；②parallel_tasks YAML——脚本 yaml.safe_load 解析 OK，6 PT；③§7 验收覆盖——11 项全部映射到 PT acceptance + E2E 人工门禁；④白名单互斥——31 条路径脚本核实全局唯一零重复、零 04-e2e/05-knowledge 越界；PT 数 6≤6；pseudocode 16/15/19/16/18/11 行均≥5；acceptance 43 项（7+6+8+8+9+5）。观察项（已闭环，非软瑕疵）：PT-03 acceptance『RSA 逐字节等价』措辞在 PKCS1v15 随机填充下不可逐字节相同，经 CODE-REVIEW 澄清为解密等价+结构等价、TASK-04 按此口径执行全绿，代码本身正确属测试规格澄清；tech-design §九『clamp』为 clippy 笔误（装饰层）。无开放软门禁不达标。"
+    },
+    {
+      "at": "2026-12-25T13:32:42+08:00",
+      "kind": "TASK-03_review",
+      "by": "leader",
+      "decision": "门禁他审通过（独立静态核验）。硬门禁全过：①白名单制无越界——脚本枚举 28 生产/工程文件全在 31 路径白名单并集，NONE 越界，零 04-e2e/05-knowledge 写入；②协议保真——protocol.rs checkLogin 13 字段（163-175 行）逐字核实、remindLogin/checkLogout 3 字段、判定顺序 loginstatus→authUrl/qysflag；③Acceptance 表齐全——§五 43 行逐 PT 7/6/8/8/9/5 与 execution-plan 完全一致，0 FAIL；④修复轮 CR-001 闭合——app_state.rs run_env_core_inner 守卫（358-360 stale=guard_stale && env_id!=__config__ && active_env!=env_id）严格位于 busy_envs.remove(353)+sessions.insert(354-356) 之后、on_done(361-363) 之前；grep 枚举 11 调用点=9 守卫（372 __config__/395/481/546/600/738/843/888/945）+2 always（1151/1223），与复审报告逐行吻合；CR-003 env_view.rs:171 文案与建议逐字一致。观察项（呈现层，非软瑕疵）：§五统计行『38 PASS+5 not-run』按 not-run aspect 计数，逐行实为 37 纯 PASS+4 双态+2 纯 not-run，substance 完整（43 项齐全/0 FAIL/双态诚实标注/5 not-run 明示归属），reviewer R6 已独立核实。无开放软门禁不达标。"
+    },
+    {
+      "at": "2026-12-25T13:32:42+08:00",
+      "kind": "CODE-REVIEW_review",
+      "by": "leader",
+      "decision": "门禁他审通过（独立核验审查结论与代码一致性）。复审 PASSED 成立：P0=0/P1=0/新增 P2=0；R6 完成度 43/43 无 FAIL、5 not-run 合理归 TASK-04/E2E（独立计数核实）；CR-001 闭合——独立读 app_state.rs 守卫代码与复审报告描述逐行吻合（stale 三条件/位置/11 调用点 9+2/always 内部守卫 is_active@1171/becomes_active@1164/active_env@1240 均核实），跨环境污染路径切断成立；CR-003 闭合（env_view.rs:171 逐字）；always 必要偏差安全（config 无条件应用正确、共享会话态写入各自守卫、唯一未守卫 delete 失败 notice 为全局非敏感告知同 __config__ 模式）；无回归（__config__ 豁免/同环境回调/冷却 ticker/busy 入口/会话状态 work 内完成均核实）；两窄窗口 fail-safe 如实备注。5 遗留 P2 观察项（CR-002/004/005/006+config.rs:126）可选不阻断。审查独立性成立（未修改代码/未执行测试 R5）。无开放软门禁不达标。"
+    },
+    {
+      "at": "2026-12-25T13:32:42+08:00",
+      "kind": "TASK-04_review",
+      "by": "leader",
+      "decision": "门禁他审通过（独立静态核验，测试已由主线程独立复跑确认 99 passed/0 failed/1 ignored）。硬门禁全过：①真实执行非静态冒充——脚本核实 100 个 #[test] 函数实体（99+1 #[ignore] 诊断探针），逐文件与 added-cases 完全吻合（rsa 11/protocol 18/http_redirect 16/cookies 5/login_guards 12/session_startup 15/tls 10/config_validate 2/secrets_roundtrip 4/probe 1 ignored/app_state_tests 6）；cargo test/check/clippy --all-targets -D warnings 0 警告/rustfmt/build --release 16,803,328B 与修复轮一致；②passed/failed/blocked/not-run 诚实区分——静态不计集成/E2E，CR-001 UI 桥接 blocked→E2E #12、10min 时间门控、config 原子写无路径注入缝均如实标注；③不改生产代码——仅 app_state.rs 4 行 cfg(test) 声明（核实）+e9-core dev-dep getrandom 0.4（已在树，核实）+Cargo.lock 工具生成，生产逻辑零改；④人工门禁如实标注——E2E #1-#12 not-run（真实凭证/IME 必须人输/CI 未 push）。标准 cargo test 无新框架（tester R2）；数据隔离（唯一 env id+清理/运行时密钥仅内存/零真实服务器流量/未提交任何密码）。未发现生产缺陷，不打回。无开放软门禁不达标。"
+    },
+    {
+      "at": "2026-12-25T13:32:42+08:00",
+      "kind": "TASK-05_review",
+      "by": "leader",
+      "decision": "门禁他审通过（独立静态核验）。硬门禁全过：①knowledge-distillation skill 调用（Rule 1 必经，self_check 记录完整执行信息收集→筛选提炼→分类组织→结构化输出→质量自检，输出结构符合 skill 方法论）；②追加不覆盖——脚本核实单章节（1 个 ## ）首次沉淀，零删改已有条目/阶段产物/代码；③不越权——仅收集提炼写入 knowledge/，未修改阶段产物/代码/流程决策。知识质量：37 条脚本核实（业务知识 8/技术决策 6/改造模式 6/踩坑记录 11/流程改进 6），逐条含模块/函数/配置/版本/错误现象/解决方式，结论导向精简；覆盖派发提炼重点（E9 协议链路/RSA 变换/13 字段/会话 Cookie/护栏/重定向/isEnableRandomCode 澄清/GPUI×reqwest 互操作/gpui-kit API 事实/CR-001 守卫模式含 always 豁免分层/rustls 握手期+TOFU/RSA 测试口径/NASM/keyring/cookie_store/交叉工具链/O-1/grilling/人工门禁/spike 先行）。G6 front matter 齐全（脚本核实 12 产物全 OK）。无开放软门禁不达标。"
+    },
+    {
+      "at": "2026-12-25T13:32:42+08:00",
+      "kind": "workflow_summary",
+      "by": "leader",
+      "decision": "最终汇总完成：五阶段（TASK-02~05+CODE-REVIEW）门禁他审全部通过，所有硬门禁独立核实满足，无开放软门禁不达标（观察项均为已闭环规格澄清/呈现层口径/装饰笔误）。总体结论=通过（PASS）。CODE-REVIEW 复审 PASSED（P0=0/P1=0，CR-001 闭合无回归）；TASK-04 99 passed/0 failed/1 ignored（主线程独立复跑确认）未发现生产缺陷。交付：双 crate（e9-core 11 模块+e9-app 7 文件）+spike+三端 CI+100 测试+12 文档产物+37 知识条；release 16.0MiB≤30MB；clippy 0 警告；凭证安全/TLS/协议保真独立复核全过。v1 自动化验证范围完整交付；遗留 E2E #1-#12 为设计内人工门禁（需用户凭证/实机/真人交互，中文 IME 必须人输、CR-001 UI 桥接运行时回归、CI 未 push、mac/Linux 实机明示除外），非交付缺陷。产物 workflow-summary.md。last_event=workflow_completed，next_target=main，last_error=null。"
+    }
+  ],
+  "summary": {
+    "status": "completed",
+    "report_path": "E:/WorkSpace/Rust/e9-login-v1/artifacts/e9-login-v1/workflow-summary.md",
+    "completed_at": "2026-12-25T13:32:42+08:00",
+    "overall_result": "passed",
+    "stage_gates": {
+      "TASK-02": "passed",
+      "TASK-03": "passed",
+      "CODE-REVIEW": "passed",
+      "TASK-04": "passed",
+      "TASK-05": "passed"
+    },
+    "manual_gates_remaining": "E2E #1-#12（真实凭证/实机/中文 IME 人输/CR-001 UI 桥接运行时回归/CI 未 push）；mac/Linux 实机明示除外",
+    "open_soft_blemishes": 0
+  }
+}
