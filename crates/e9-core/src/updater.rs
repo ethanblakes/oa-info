@@ -146,7 +146,9 @@ pub fn check_for_update(update_url: &str) -> Result<UpdateInfo> {
     if !(200..300).contains(&status) {
         return Err(E9Error::HttpStatus(status));
     }
-    let body: Value = resp.json().map_err(|_| E9Error::InvalidJson)?;
+    let body: Value = resp.json().map_err(|_| {
+        E9Error::Config("更新清单格式无效（服务端未返回有效 JSON）。".to_string())
+    })?;
     parse_update_response(&body, current_platform_key(), CURRENT_VERSION)
 }
 

@@ -1252,7 +1252,7 @@ impl RootView {
 
     /// 启动时后台静默检测新版本（失败完全忽略，不打扰用户）。
     fn check_update_silently(&mut self, cx: &mut Context<Self>) {
-        let url = updater::resolve_update_url(&self.config.update_url);
+        let url = updater::DEFAULT_UPDATE_URL.to_string();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -1304,7 +1304,7 @@ impl RootView {
             return;
         }
 
-        let url = updater::resolve_update_url(&self.config.update_url);
+        let url = updater::DEFAULT_UPDATE_URL.to_string();
         if let Some(state) = self.update_dialog.as_mut() {
             state.checking = true;
             state.error = None;
