@@ -35,8 +35,6 @@ use crate::mcp::{short_conn_error, ConnectionBackend, LiveConnection, McpRegistr
 use crate::query_state::{QueryBackEntry, QueryView, QueryWorkbenchState};
 use crate::ui;
 
-static BRAND_ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
-
 /// 界面模式：环境与登录 / 查询工作台 / 客户与代码仓。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -290,8 +288,6 @@ pub struct RootView {
     pub relogin: Arc<ReloginCoordinator>,
     /// MCP 服务监听信息。
     pub mcp_info: McpServerInfo,
-    /// 解码后的应用图标（侧边栏与登录页品牌展示）。
-    pub brand_icon: Option<Arc<RenderImage>>,
     /// 顶部 MCP 复制成功提示文案。
     pub mcp_toast: Option<SharedString>,
     /// E10 环境的登录准备上下文（RSA 公钥 / 皮肤 ID / 验证码 token）。
@@ -337,7 +333,6 @@ impl RootView {
             .filter(|id| config.environments.iter().any(|e| &e.id == id))
             .or_else(|| config.environments.first().map(|e| e.id.clone()));
         let login_form = LoginFormState::new(window, cx);
-        let brand_icon = decode_png_bgra(BRAND_ICON_BYTES).ok();
         let relogin = mcp_registry.relogin_coordinator();
         mcp_registry.set_secrets(Arc::clone(&secrets));
         mcp_registry.set_write_enabled(config.mcp_write_enabled);
@@ -363,7 +358,6 @@ impl RootView {
             mcp_registry,
             relogin,
             mcp_info,
-            brand_icon,
             mcp_toast: None,
             e10_prepared: HashMap::new(),
             customer_editor: None,

@@ -1,10 +1,10 @@
 //! 统一应用顶栏（App Shell Header）：贯穿所有一级视图。
 //!
-//! 左侧品牌标识，中间一级导航（环境与登录 / 查询工作台 / 客户与代码仓），
-//! 右侧常驻全局保活状态胶囊与 MCP 服务状态胶囊。
+//! 左侧一级导航（环境与登录 / 查询工作台 / 客户与代码仓），
+//! 右侧常驻版本更新、AI 识图、全局保活与 MCP 服务状态胶囊。
 
 use gpui_kit::prelude::*;
-use gpui_kit::{div, img, px, rgb, Context, Div, SharedString};
+use gpui_kit::{div, px, rgb, Context, Div, SharedString};
 
 use crate::app_state::{Mode, RootView};
 
@@ -28,28 +28,6 @@ pub fn render_header(root: &RootView, cx: &mut Context<RootView>) -> Div {
     let connected_count = root.connected_env_count();
     let total_envs = root.config.environments.len();
     let customer_count = root.config.customers.len();
-
-    let brand_icon = match root.brand_icon.clone() {
-        Some(icon) => div().size(px(26.)).child(img(icon).size(px(26.))),
-        None => div()
-            .size(px(26.))
-            .rounded(px(6.))
-            .bg(rgb(TEXT_PRIMARY))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_xs()
-            .text_color(rgb(SURFACE_WHITE))
-            .child("E"),
-    };
-
-    let brand = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(9.))
-        .child(brand_icon)
-        .child(div().text_sm().text_color(rgb(TEXT_PRIMARY)).child("OA 信息采集"));
 
     let is_env_tab = root.mode == Mode::Login;
     let is_main_tab = root.mode == Mode::Main;
@@ -294,15 +272,7 @@ pub fn render_header(root: &RootView, cx: &mut Context<RootView>) -> Div {
         .bg(rgb(SURFACE_WHITE))
         .border_b_1()
         .border_color(rgb(BORDER_SUBTLE))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(20.))
-                .child(brand)
-                .child(nav),
-        )
+        .child(nav)
         .child(right_actions)
 }
 

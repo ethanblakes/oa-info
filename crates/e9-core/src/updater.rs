@@ -341,13 +341,12 @@ fn apply_and_relaunch(staged_bin: &Path, current_exe: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let script_path = staged_bin
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("apply_update.cmd");
+    let work_dir = staged_bin.parent().unwrap_or_else(|| Path::new("."));
+    let script_path = work_dir.join("apply_update.cmd");
     let src = staged_bin.display();
     let dst = current_exe.display();
-    // 等待当前进程退出后重试覆盖 5 次，覆盖成功后自动拉起新版本并清理临时脚本。
+    let dir = work_dir.display();
+    // 等待当前进程退出后重试覆盖，覆盖成功后拉起新版本并清理整个临时更新目录。
     let script = format!(
         "@echo off\r\n\
          chcp 65001 >nul\r\n\
@@ -357,7 +356,8 @@ fn apply_and_relaunch(staged_bin: &Path, current_exe: &Path) -> Result<()> {
          )\r\n\
          :launch\r\n\
          start \"\" \"{dst}\"\r\n\
-         del \"%~f0\" >nul 2>&1\r\n"
+         cd /d \"%TEMP%\" >nul 2>&1\r\n\
+         rd /s /q \"{dir}\" >nul 2>&1\r\n"
     );
     fs::write(&script_path, script)
         .map_err(|e| E9Error::Config(format!("生成更新脚本失败：{e}")))?;
@@ -386,6 +386,10 @@ fn apply_and_relaunch(staged_bin: &Path, current_exe: &Path) -> Result<()> {
         .map_err(|e| E9Error::Config(format!("复制新版本程序失败：{e}")))?;
     fs::rename(&sibling_tmp, current_exe)
         .map_err(|e| E9Error::Config(format!("替换当前程序失败：{e}")))?;
+
+    if let Some(work_dir) = staged_bin.parent() {
+        let _ = fs::remove_dir_all(work_dir);
+    }
 
     Command::new(current_exe)
         .spawn()
