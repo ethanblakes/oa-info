@@ -741,6 +741,7 @@ fn snapshot_export_and_offline_load_roundtrip() {
         include_form_js: false,
         max_workflows: 5,
         throttle_ms: 0,
+        resume_from: None,
         tenant_key: Some("tvair0405c".to_string()),
         tenant_name: Some("三花智控".to_string()),
     };

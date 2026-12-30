@@ -662,17 +662,24 @@ fn build_cell_rows(rows: &[&Map<String, Value>], columns: &[Column]) -> Vec<Tabl
         .collect()
 }
 
-/// 单元格取值：纯值 → 字符串；缺失/空串/非标量回退去标签的 `<key>span`；敏感键掩码。
+/// 单元格取值：优先采用非空的去标签 `<key>span`（E9 WeaTable 的 transMethod 展示值，
+/// 如状态中文、下次执行时间、机构/表单名）；缺失或为空时回退原始标量值；敏感键掩码。
+/// 注意：行原始对象 `TableRow.raw` 仍完整保留原始 ID 与 `*span`，不影响钻取取 ID。
 fn cell_text(row: &Map<String, Value>, key: &str) -> String {
+    if let Some(span) = span_fallback(row, key) {
+        if !span.trim().is_empty() {
+            return mask_text(key, &span);
+        }
+    }
     let text = match row.get(key) {
         Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
         Some(Value::Bool(b)) => b.to_string(),
         Some(v @ (Value::Array(_) | Value::Object(_))) => {
             // 嵌套 JSON 先经 `mask_value` 递归掩码再序列化（敏感键不得进入单元格文本）。
-            span_fallback(row, key).unwrap_or_else(|| compact_json(&mask_value(v)))
+            compact_json(&mask_value(v))
         }
-        _ => span_fallback(row, key).unwrap_or_default(),
+        _ => String::new(),
     };
     mask_text(key, &text)
 }

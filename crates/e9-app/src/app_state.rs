@@ -238,10 +238,15 @@ pub struct SnapshotExportState {
     pub include_ecode: bool,
     pub all_workflows: bool,
     pub include_form_js: bool,
+    /// 请求节流间隔（毫秒，默认 300ms）。
+    pub throttle_ms: u64,
     pub workflow_ids: Entity<InputState>,
     pub exporting: bool,
     pub cancel: Arc<AtomicBool>,
     pub progress_text: Option<SharedString>,
+    pub progress_done: usize,
+    pub progress_total: usize,
+    pub started_at: Option<std::time::Instant>,
     pub done_notice: Option<SharedString>,
     pub error: Option<SharedString>,
 }
@@ -1288,10 +1293,14 @@ impl RootView {
             include_ecode: true,
             all_workflows: false,
             include_form_js: true,
+            throttle_ms: 300,
             workflow_ids,
             exporting: false,
             cancel: Arc::new(AtomicBool::new(false)),
             progress_text: None,
+            progress_done: 0,
+            progress_total: 0,
+            started_at: None,
             done_notice: None,
             error: None,
         });
@@ -1320,9 +1329,18 @@ impl RootView {
         }
     }
 
-    /// 选择保存位置并开始后台导出离线快照 `.zip`。
+    /// 选择保存位置并开始全新导出离线快照 `.zip`。
     pub fn on_snapshot_export_start(&mut self, cx: &mut Context<Self>) {
-        let (env_id, include_base, include_ecode, all_workflows, include_form_js, raw_wf_ids) = {
+        self.run_snapshot_export(false, cx);
+    }
+
+    /// 从已有离线快照 `.zip` 断点续传（自动跳过已采集的基础目录、e-code 与流程）。
+    pub fn on_snapshot_export_resume(&mut self, cx: &mut Context<Self>) {
+        self.run_snapshot_export(true, cx);
+    }
+
+    fn run_snapshot_export(&mut self, is_resume: bool, cx: &mut Context<Self>) {
+        let (env_id, include_base, include_ecode, all_workflows, include_form_js, throttle_ms, raw_wf_ids) = {
             let Some(state) = self.snapshot_export.as_ref() else {
                 return;
             };
@@ -1335,6 +1353,7 @@ impl RootView {
                 state.include_ecode,
                 state.all_workflows,
                 state.include_form_js,
+                state.throttle_ms,
                 state.workflow_ids.read(cx).value().to_string(),
             )
         };
@@ -1361,14 +1380,15 @@ impl RootView {
             .map(ToString::to_string)
             .collect();
         let cur_tenant = self.mcp_registry.current_e10_tenant(&env_id);
-        let opts = ExportOptions {
+        let mut opts = ExportOptions {
             include_base_catalog: include_base,
             include_ecode,
             workflow_ids,
             all_workflows,
             include_form_js,
-            max_workflows: 30,
-            throttle_ms: 120,
+            max_workflows: 0,
+            throttle_ms,
+            resume_from: None,
             tenant_key: cur_tenant.as_ref().map(|t| t.tenant_key.clone()),
             tenant_name: cur_tenant.as_ref().map(|t| t.tenant_name.clone()),
         };
@@ -1385,42 +1405,74 @@ impl RootView {
                 .collect::<String>(),
             env.system_kind.as_str()
         );
-        let Some(output_path) = crate::file_dialog::pick_save_zip_path(&default_name) else {
-            return;
-        };
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        if let Some(state) = self.snapshot_export.as_mut() {
-            state.cancel = Arc::clone(&cancel);
-            state.exporting = true;
-            state.error = None;
-            state.done_notice = None;
-            state.progress_text = Some("正在初始化离线采集…".into());
-        }
-        cx.notify();
-
-        let shared_progress: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let prog_writer = Arc::clone(&shared_progress);
-        let prog_reader = Arc::clone(&shared_progress);
-        let done_flag = Arc::new(AtomicBool::new(false));
-        let done_reader = Arc::clone(&done_flag);
-
-        // 轮询进度文本回 UI（轻量 200ms 刷新）
+        // 异步在后台线程弹出原生文件对话框，绝不在 GPUI UI 线程同步阻塞（防 Win32 消息重入崩溃）。
         cx.spawn(async move |this, cx| {
-            while !done_reader.load(Ordering::Relaxed) {
-                cx.background_executor()
-                    .timer(Duration::from_millis(200))
-                    .await;
-                let latest = prog_reader
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.take());
-                if let Some(txt) = latest {
-                    let ok = this
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    if is_resume {
+                        crate::file_dialog::pick_open_zip_path()
+                    } else {
+                        crate::file_dialog::pick_save_zip_path(&default_name)
+                    }
+                })
+                .await;
+            let Some(output_path) = picked else {
+                return;
+            };
+            if is_resume {
+                opts.resume_from = Some(output_path.clone());
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_for_ui = Arc::clone(&cancel);
+            let started = this
+                .update(cx, |view, cx| {
+                    let Some(state) = view.snapshot_export.as_mut() else {
+                        return false;
+                    };
+                    if state.exporting {
+                        return false;
+                    }
+                    state.cancel = cancel_for_ui;
+                    state.exporting = true;
+                    state.error = None;
+                    state.done_notice = None;
+                    state.progress_text = Some("正在初始化离线采集…".into());
+                    state.progress_done = 0;
+                    state.progress_total = 0;
+                    state.started_at = Some(std::time::Instant::now());
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !started {
+                return;
+            }
+
+            let shared_progress: Arc<Mutex<Option<(String, usize, usize)>>> =
+                Arc::new(Mutex::new(None));
+            let prog_writer = Arc::clone(&shared_progress);
+            let prog_reader = Arc::clone(&shared_progress);
+            let done_flag = Arc::new(AtomicBool::new(false));
+            let done_reader = Arc::clone(&done_flag);
+
+            // 轮询进度文本与进度条回 UI（200ms 刷新，同时驱动已用时间/ETA 实时更新）
+            let this_poll = this.clone();
+            cx.spawn(async move |cx| {
+                while !done_reader.load(Ordering::Relaxed) {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(200))
+                        .await;
+                    let latest = prog_reader.lock().ok().and_then(|mut g| g.take());
+                    let ok = this_poll
                         .update(cx, |view, cx| {
                             if let Some(s) = view.snapshot_export.as_mut() {
                                 if s.exporting {
-                                    s.progress_text = Some(txt.into());
+                                    if let Some((stage, done, total)) = latest {
+                                        s.progress_text = Some(stage.into());
+                                        s.progress_done = done;
+                                        s.progress_total = total;
+                                    }
                                     cx.notify();
                                 }
                             }
@@ -1430,17 +1482,15 @@ impl RootView {
                         break;
                     }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
 
-        cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
                     snapshot::export_snapshot(&env, &client, &output_path, &opts, &cancel, |p| {
                         if let Ok(mut g) = prog_writer.lock() {
-                            *g = Some(format!("{} ({}/{})", p.stage, p.done, p.total));
+                            *g = Some((p.stage, p.done, p.total));
                         }
                     })
                 })
@@ -1450,6 +1500,9 @@ impl RootView {
                 if let Some(s) = view.snapshot_export.as_mut() {
                     s.exporting = false;
                     s.progress_text = None;
+                    s.progress_done = 0;
+                    s.progress_total = 0;
+                    s.started_at = None;
                     match res {
                         Ok(report) => {
                             let status_word = if report.cancelled {
@@ -1481,15 +1534,22 @@ impl RootView {
 
     /// 导入离线快照 `.zip` 并立即挂载到环境列表与 MCP 服务。
     pub fn on_import_offline_snapshot(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = crate::file_dialog::pick_open_zip_path() else {
-            return;
-        };
-        self.login_form.error = None;
-        self.login_form.notice = Some("正在加载离线快照…".into());
-        cx.notify();
-
-        let path_str = path.to_string_lossy().to_string();
+        // 异步在后台线程弹出原生文件选择对话框，绝不在 GPUI UI 线程同步阻塞。
         cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { crate::file_dialog::pick_open_zip_path() })
+                .await;
+            let Some(path) = picked else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.login_form.error = None;
+                view.login_form.notice = Some("正在加载离线快照…".into());
+                cx.notify();
+            });
+
+            let path_str = path.to_string_lossy().to_string();
             let loaded = cx
                 .background_executor()
                 .spawn(async move { OfflineSnapshot::load(&path) })

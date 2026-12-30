@@ -97,10 +97,12 @@ pub struct ExportOptions {
     pub all_workflows: bool,
     /// 深度采集流程时是否拉取表单/布局 JS 源码。
     pub include_form_js: bool,
-    /// 深度采集流程上限（0 表示不限，默认 30）。
+    /// 深度采集流程上限（0 表示不限 / 全量采集，默认 0）。
     pub max_workflows: usize,
-    /// 请求节流间隔（毫秒，默认 120ms，避免压垮客户 OA）。
+    /// 请求节流间隔（毫秒，默认 300ms，避免压垮客户 OA）。
     pub throttle_ms: u64,
+    /// 断点续传源快照路径（Some 时自动继承已采集的目录/e-code/流程，跳过已完成项继续采集）。
+    pub resume_from: Option<PathBuf>,
     /// E10 当前租户 key（可选，仅记录元数据）。
     pub tenant_key: Option<String>,
     /// E10 当前租户名称（可选，仅记录元数据）。
@@ -115,8 +117,9 @@ impl Default for ExportOptions {
             workflow_ids: Vec::new(),
             all_workflows: false,
             include_form_js: true,
-            max_workflows: 30,
-            throttle_ms: 120,
+            max_workflows: 0,
+            throttle_ms: 300,
+            resume_from: None,
             tenant_key: None,
             tenant_name: None,
         }
@@ -443,6 +446,24 @@ pub fn export_snapshot(
 
     let mut discovered_workflows: Vec<(String, String)> = Vec::new();
     let mut cancelled = false;
+    let mut resume = ResumeState::default();
+
+    if let Some(resume_path) = opts.resume_from.as_ref().filter(|p| p.exists()) {
+        on_progress(ExportProgress {
+            stage: "正在加载已有快照断点，准备续传…".to_string(),
+            done: 0,
+            total: 1,
+        });
+        load_resume_checkpoint(
+            resume_path,
+            env.system_kind,
+            &mut zip,
+            zip_opts,
+            &mut manifest,
+            &mut discovered_workflows,
+            &mut resume,
+        )?;
+    }
 
     match env.system_kind {
         SystemKind::E9 => {
@@ -455,6 +476,7 @@ pub fn export_snapshot(
                 zip_opts,
                 &mut manifest,
                 &mut discovered_workflows,
+                &mut resume,
                 &mut cancelled,
             )?;
         }
@@ -468,6 +490,7 @@ pub fn export_snapshot(
                 zip_opts,
                 &mut manifest,
                 &mut discovered_workflows,
+                &mut resume,
                 &mut cancelled,
             )?;
         }
@@ -496,6 +519,105 @@ pub fn export_snapshot(
     })
 }
 
+#[derive(Default)]
+struct ResumeState {
+    written_paths: HashSet<String>,
+    done_queries: HashSet<String>,
+    done_ecode_ids: HashSet<String>,
+    done_workflow_ids: HashSet<String>,
+}
+
+fn load_resume_checkpoint(
+    resume_path: &Path,
+    expected_kind: SystemKind,
+    zip: &mut ZipWriter<File>,
+    zip_opts: SimpleFileOptions,
+    manifest: &mut SnapshotManifest,
+    discovered_workflows: &mut Vec<(String, String)>,
+    resume: &mut ResumeState,
+) -> Result<()> {
+    let file = File::open(resume_path)
+        .map_err(|e| E9Error::Config(format!("无法打开续传快照文件：{e}")))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| E9Error::Config(format!("无效的续传快照压缩包：{e}")))?;
+
+    if let Some(prev_text) = read_zip_string(&mut archive, "manifest.json") {
+        if let Ok(prev) = serde_json::from_str::<SnapshotManifest>(&prev_text) {
+            if prev.system_kind != expected_kind {
+                return Err(E9Error::Config(format!(
+                    "续传快照系统类型（{}）与当前环境（{}）不一致，无法续传。",
+                    prev.system_kind.as_str(),
+                    expected_kind.as_str()
+                )));
+            }
+            manifest.snapshot_id = prev.snapshot_id;
+            manifest.cached_queries = prev.cached_queries;
+            manifest.cached_workflows = prev.cached_workflows;
+            manifest.ecode_files_count = prev.ecode_files_count;
+            for q in &manifest.cached_queries {
+                resume.done_queries.insert(q.clone());
+            }
+            for wf in &manifest.cached_workflows {
+                resume.done_workflow_ids.insert(wf.workflow_id.clone());
+            }
+        }
+    }
+
+    for i in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().to_string();
+        // manifest.json / README.md / raw/ecode/index.json 将在本次采集末尾重新生成
+        if name == "manifest.json" || name == "README.md" || name == "raw/ecode/index.json" {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if entry.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        // 从已有缓存恢复流程清单，以便跳过基础目录时仍能续采剩余深度流程
+        if name == "raw/queries/wf.path.list.json" {
+            if let Ok(outcome) = serde_json::from_slice::<QueryOutcome>(&buf) {
+                for row in &outcome.rows {
+                    let id = json_scalar(&row.raw, &["id", "workflowid", "workflowId"]);
+                    let wf_name = json_scalar(&row.raw, &["workflowname", "workflowName", "name"]);
+                    if !id.is_empty() {
+                        discovered_workflows.push((id, wf_name));
+                    }
+                }
+            }
+        } else if name == "raw/queries/e10.wf.list.json" {
+            if let Ok(val) = serde_json::from_slice::<Value>(&buf) {
+                if let Some(rows) = val.pointer("/data/datas").and_then(Value::as_array) {
+                    for r in rows {
+                        let id = json_scalar(r, &["id"]);
+                        let title = json_scalar(r, &["title", "name"]);
+                        if !id.is_empty() {
+                            discovered_workflows.push((id, title));
+                        }
+                    }
+                }
+            }
+        } else if let Some(rest) = name.strip_prefix("raw/ecode/files/") {
+            if let Some(fid) = rest.strip_suffix(".json") {
+                resume.done_ecode_ids.insert(fid.to_string());
+            }
+        }
+
+        if resume.written_paths.insert(name.clone()) {
+            zip.start_file(&name, zip_opts)
+                .map_err(|e| E9Error::Config(format!("续传写入压缩包失败：{e}")))?;
+            zip.write_all(&buf)
+                .map_err(|e| E9Error::Config(format!("续传写入压缩包失败：{e}")))?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn export_e9(
     client: &OaClient,
@@ -506,16 +628,17 @@ fn export_e9(
     zip_opts: SimpleFileOptions,
     manifest: &mut SnapshotManifest,
     discovered_workflows: &mut Vec<(String, String)>,
+    resume: &mut ResumeState,
     cancelled: &mut bool,
 ) -> Result<()> {
     // 1. 基础目录采集
     if opts.include_base_catalog {
         const E9_BASE_QUERIES: &[&str] = &[
+            "wf.wftype.list",
             "wf.path.list",
             "sys.role.list",
-            "cube.app.tree",
-            "cube.form.list",
-            "int.esb.list",
+            "sys.rightgroup.list",
+            "cube.app.list",
             "int.schedule.list",
             "int.datasource.list",
         ];
@@ -524,9 +647,17 @@ fn export_e9(
                 *cancelled = true;
                 return Ok(());
             }
+            if resume.done_queries.contains(*qid) {
+                on_progress(ExportProgress {
+                    stage: format!("基础目录（断点跳过）：{qid}"),
+                    done: idx + 1,
+                    total: E9_BASE_QUERIES.len(),
+                });
+                continue;
+            }
             on_progress(ExportProgress {
-                stage: format!("正在采集基础目录：{qid}"),
-                done: idx,
+                stage: format!("基础目录：{qid}"),
+                done: idx + 1,
                 total: E9_BASE_QUERIES.len(),
             });
             let Some(item) = find(qid) else { continue };
@@ -538,8 +669,33 @@ fn export_e9(
                 data_key: None,
             };
             match execute(client, &req) {
-                Ok(outcome) => {
+                Ok(mut outcome) => {
+                    // 对 wf.path.list 自动翻页拉全，避免流程超过 200 条时被截断遗漏
                     if *qid == "wf.path.list" {
+                        if let (Some(total), Some(dk)) =
+                            (outcome.total, outcome.data_key.clone())
+                        {
+                            let mut next_page: u32 = 2;
+                            while (outcome.rows.len() as u64) < total
+                                && !cancel.load(Ordering::Relaxed)
+                            {
+                                throttle(opts.throttle_ms);
+                                let page_req = ExecuteRequest {
+                                    item,
+                                    filters: &[],
+                                    page: next_page,
+                                    page_size: Some(200),
+                                    data_key: Some(&dk),
+                                };
+                                match execute(client, &page_req) {
+                                    Ok(more) if !more.rows.is_empty() => {
+                                        outcome.rows.extend(more.rows);
+                                        next_page += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
                         for row in &outcome.rows {
                             let id = json_scalar(&row.raw, &["id", "workflowid", "workflowId"]);
                             let name = json_scalar(&row.raw, &["workflowname", "workflowName", "name"]);
@@ -647,6 +803,14 @@ fn export_e9(
                 *cancelled = true;
                 break;
             }
+            if resume.done_ecode_ids.contains(&entry.id) {
+                on_progress(ExportProgress {
+                    stage: format!("E9 e-code（断点跳过）：{}", entry.name),
+                    done: idx + 1,
+                    total: total_files.max(1),
+                });
+                continue;
+            }
             on_progress(ExportProgress {
                 stage: format!("正在下载 E9 e-code ({}/{})：{}", idx + 1, total_files, entry.name),
                 done: idx + 1,
@@ -690,6 +854,14 @@ fn export_e9(
         if cancel.load(Ordering::Relaxed) {
             *cancelled = true;
             break;
+        }
+        if resume.done_workflow_ids.contains(&wf_id) {
+            on_progress(ExportProgress {
+                stage: format!("深度流程（断点跳过）：{wf_id} {hint_name}"),
+                done: idx + 1,
+                total: total_wf.max(1),
+            });
+            continue;
         }
         on_progress(ExportProgress {
             stage: format!("正在深度采集流程 ({}/{})：{} {}", idx + 1, total_wf, wf_id, hint_name),
@@ -802,6 +974,7 @@ fn export_e10(
     zip_opts: SimpleFileOptions,
     manifest: &mut SnapshotManifest,
     discovered_workflows: &mut Vec<(String, String)>,
+    resume: &mut ResumeState,
     cancelled: &mut bool,
 ) -> Result<()> {
     // 1. E10 基础目录采集
@@ -822,9 +995,17 @@ fn export_e10(
                 *cancelled = true;
                 return Ok(());
             }
+            if resume.done_queries.contains(*qid) {
+                on_progress(ExportProgress {
+                    stage: format!("E10 基础目录（断点跳过）：{qid}"),
+                    done: idx + 1,
+                    total: E10_BASE_QUERIES.len(),
+                });
+                continue;
+            }
             on_progress(ExportProgress {
                 stage: format!("正在采集 E10 基础目录：{qid}"),
-                done: idx,
+                done: idx + 1,
                 total: E10_BASE_QUERIES.len(),
             });
             let Some(ep) = e10::find_endpoint(qid) else { continue };
@@ -933,6 +1114,14 @@ fn export_e10(
                 *cancelled = true;
                 break;
             }
+            if resume.done_ecode_ids.contains(&entry.id) {
+                on_progress(ExportProgress {
+                    stage: format!("E10 e-code（断点跳过）：{}", entry.name),
+                    done: idx + 1,
+                    total: total_files.max(1),
+                });
+                continue;
+            }
             on_progress(ExportProgress {
                 stage: format!("正在下载 E10 e-code ({}/{})：{}", idx + 1, total_files, entry.name),
                 done: idx + 1,
@@ -972,6 +1161,14 @@ fn export_e10(
         if cancel.load(Ordering::Relaxed) {
             *cancelled = true;
             break;
+        }
+        if resume.done_workflow_ids.contains(&wf_id) {
+            on_progress(ExportProgress {
+                stage: format!("E10 深度流程（断点跳过）：{wf_id} {hint_name}"),
+                done: idx + 1,
+                total: total_wf.max(1),
+            });
+            continue;
         }
         on_progress(ExportProgress {
             stage: format!("正在深度采集 E10 流程 ({}/{})：{} {}", idx + 1, total_wf, wf_id, hint_name),

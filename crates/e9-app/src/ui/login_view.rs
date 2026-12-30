@@ -94,6 +94,7 @@ fn render_env_sidebar(root: &mut RootView, cx: &mut Context<RootView>) -> Div {
         .gap(px(6.))
         .flex_1()
         .min_h(px(0.))
+        .pr(px(12.))
         .id("login-env-list")
         .overflow_y_scrollbar();
 

@@ -786,9 +786,15 @@ fn render_sidebar(
         .gap(px(3.))
         .flex_1()
         .min_h(px(0.))
+        .pr(px(10.))
         .id("main-sidebar-scroll")
         .overflow_y_scrollbar()
         .child(account_row);
+
+    let offline_cached_queries: Option<std::collections::HashSet<String>> = env
+        .filter(|e| root.is_offline_snapshot(&e.id))
+        .and_then(|e| root.offline_snapshots.get(&e.id))
+        .map(|snap| snap.manifest.cached_queries.iter().cloned().collect());
 
     let is_e10 = env.is_some_and(|e| e.system_kind == e9_core::config::SystemKind::E10);
     if is_e10 {
@@ -863,8 +869,14 @@ fn render_sidebar(
         }
     } else {
         for cat in Category::ALL {
-            let cat_items = items_in(cat);
-            let expanded = root.query.expanded.contains(&cat);
+            let mut cat_items = items_in(cat);
+            if let Some(cached) = offline_cached_queries.as_ref() {
+                cat_items.retain(|item| cached.contains(item.id));
+                if cat_items.is_empty() {
+                    continue;
+                }
+            }
+            let expanded = root.query.expanded.contains(&cat) || offline_cached_queries.is_some();
             let arrow = if expanded { "▾" } else { "▸" };
             nav = nav.child(
                 div()

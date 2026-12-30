@@ -22,9 +22,13 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Option<Div> {
     let include_ecode = state.include_ecode;
     let all_workflows = state.all_workflows;
     let include_form_js = state.include_form_js;
+    let throttle_ms = state.throttle_ms;
     let workflow_ids_input = state.workflow_ids.clone();
     let exporting = state.exporting;
     let progress = state.progress_text.clone();
+    let progress_done = state.progress_done;
+    let progress_total = state.progress_total;
+    let started_at = state.started_at;
     let done_notice = state.done_notice.clone();
     let error = state.error.clone();
 
@@ -150,8 +154,8 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Option<Div> {
         ))
         .child(toggle_row(
             "snap-opt-all-wf",
-            "自动深度采集前 30 条流程",
-            "批量抓流程表结构、节点列表、节点前/后附加操作（耗时较长，内置节流保护）",
+            "自动深度采集全部流程（全量，不设上限）",
+            "批量抓全部流程的表结构、节点列表、节点前/后附加操作；支持随时取消并保留已采集部分",
             all_workflows,
             exporting,
             Box::new(|root, cx| {
@@ -183,20 +187,135 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Option<Div> {
                     div()
                         .text_xs()
                         .text_color(rgb(TEXT_MUTED))
+                        .child("请求节流间隔（单线程串行执行，可按客户服务器承受能力选择）："),
+                )
+                .child({
+                    const PACES: &[(u64, &str)] = &[
+                        (120, "120ms 快速"),
+                        (300, "300ms 稳妥"),
+                        (600, "600ms 保守"),
+                        (1000, "1000ms 极慢"),
+                    ];
+                    let mut row = div().flex().flex_row().flex_wrap().gap(px(6.));
+                    for &(ms, label) in PACES {
+                        let active = throttle_ms == ms;
+                        let mut btn = Button::new(SharedString::from(format!("snap-pace-{ms}")))
+                            .compact()
+                            .label(label);
+                        btn = if active { btn.primary() } else { btn.outline() };
+                        if !exporting {
+                            btn = btn.on_click(cx.listener(move |root, _, _, cx| {
+                                if let Some(s) = root.snapshot_export.as_mut() {
+                                    s.throttle_ms = ms;
+                                }
+                                cx.notify();
+                            }));
+                        }
+                        row = row.child(btn);
+                    }
+                    row
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(TEXT_MUTED))
                         .child("定向深度采集指定流程 ID（英文逗号分隔，填写后优先按指定 ID 采集）"),
                 )
                 .child(Input::new(&workflow_ids_input)),
         )
-        .children(progress.map(|p| {
+        .children(progress.map(|stage| {
+            let pct: f32 = if progress_total > 0 {
+                ((progress_done.min(progress_total) as f32) / (progress_total as f32)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let pct_int = (pct * 100.0).round() as u32;
+            let bar_width_px = (452.0 * pct).max(if progress_total > 0 { 6.0 } else { 0.0 });
+            let elapsed_secs = started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            let time_meta = if progress_done > 0 && progress_total > progress_done && elapsed_secs > 0 {
+                let eta_secs = (elapsed_secs as f64 * (progress_total - progress_done) as f64
+                    / progress_done as f64)
+                    .round() as u64;
+                format!(
+                    "已用 {} · 预计剩余 ~{}",
+                    fmt_duration(elapsed_secs),
+                    fmt_duration(eta_secs)
+                )
+            } else {
+                format!("已用 {}", fmt_duration(elapsed_secs))
+            };
             div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
                 .px(px(12.))
-                .py(px(8.))
+                .py(px(10.))
                 .rounded(px(8.))
                 .bg(rgb(SUB_SURFACE))
-                .text_xs()
-                .font_family("Consolas")
-                .text_color(rgb(TEXT_PRIMARY))
-                .child(p)
+                .border_1()
+                .border_color(rgb(BORDER_SUBTLE))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .child(stage),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_family("Consolas")
+                                .text_color(rgb(EMERALD_DARK))
+                                .child(SharedString::from(if progress_total > 0 {
+                                    format!("{progress_done}/{progress_total} ({pct_int}%)")
+                                } else {
+                                    "准备中…".to_string()
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(452.))
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .bg(rgb(BORDER_SUBTLE))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(bar_width_px))
+                                .rounded(px(3.))
+                                .bg(rgb(EMERALD)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .font_family("Consolas")
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(SharedString::from(format!("节流间隔：{throttle_ms}ms/次")))
+                        .child(SharedString::from(time_meta)),
+                )
         }))
         .children(done_notice.map(|n| {
             div()
@@ -231,6 +350,12 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Option<Div> {
                         .on_click(cx.listener(|root, _, _, cx| root.on_snapshot_export_close(cx)))
                 }))
                 .children((!exporting).then(|| {
+                    Button::new("snap-export-resume")
+                        .outline()
+                        .label("从已有快照续传")
+                        .on_click(cx.listener(|root, _, _, cx| root.on_snapshot_export_resume(cx)))
+                }))
+                .children((!exporting).then(|| {
                     Button::new("snap-export-start")
                         .primary()
                         .label("选择保存位置并导出 (.zip)")
@@ -249,4 +374,16 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Option<Div> {
             .bg(rgba(0x00000066))
             .child(card),
     )
+}
+
+fn fmt_duration(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins >= 60 {
+        let hrs = mins / 60;
+        let m = mins % 60;
+        format!("{hrs:02}:{m:02}:{rem:02}")
+    } else {
+        format!("{mins:02}:{rem:02}")
+    }
 }

@@ -871,8 +871,8 @@ fn parse_table_data_filters_hidden_and_random_columns_and_falls_back_to_span() {
     assert_eq!(table.rows.len(), 1);
     assert_eq!(
         cell_strs(&table.rows[0]),
-        vec!["1001", "示例角色", "0", "10", "0", "3"],
-        "纯值优先（type 取 \"0\" 而非 typespan），空串回退 span 并剥离 HTML"
+        vec!["1001", "示例角色", "赋权角色", "示例机构", "0", "3"],
+        "优先采用非空去标签 span 展示值（如 typespan/subcompanyidspan），原始 ID 保留在 raw 中"
     );
     assert_eq!(table.rows[0].raw, mask_value(&v["datas"][0]));
     assert_eq!(table.rows[0].raw["idspan"], v["datas"][0]["idspan"]);
@@ -986,7 +986,7 @@ fn parse_wea_table_125_excludes_hidden_and_random_field_columns() {
     );
     assert_eq!(
         cell_strs(&table.rows[0]),
-        vec!["示例流程", "-1001", "152", "-100", "6"]
+        vec!["示例流程", "示例表单", "示例流程类型", "-100", "示例机构"]
     );
     // 钻取所需字段保留在 raw。
     assert_eq!(table.rows[0].raw["randomField0"], "9001");

@@ -31,62 +31,89 @@ pub fn pick_open_zip_path() -> Option<PathBuf> {
 fn win32_file_dialog(is_save: bool, default_filename: &str) -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
         OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
 
-    fn to_wide_nul(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+    // 在独立 STA 线程中调用原生文件对话框，避免在 GPUI 主 UI 线程触发嵌套 Win32 消息循环
+    // 导致 WndProc 重入 RefCell::borrow_mut() 引发 panic/abort。
+    let default_name = default_filename.to_string();
+    std::thread::Builder::new()
+        .name("oa-info-file-dialog".to_string())
+        .spawn(move || {
+            let hr = unsafe {
+                CoInitializeEx(
+                    std::ptr::null(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                )
+            };
+            let need_uninit = hr >= 0;
 
-    let filter: Vec<u16> = "OA 离线快照 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let title = to_wide_nul(if is_save {
-        "导出 OA 离线快照 (.zip)"
-    } else {
-        "选择 OA 离线快照 (.zip)"
-    });
-    let def_ext = to_wide_nul("zip");
+            fn to_wide_nul(s: &str) -> Vec<u16> {
+                s.encode_utf16().chain(std::iter::once(0)).collect()
+            }
 
-    let mut file_buf = vec![0u16; 1024];
-    if !default_filename.is_empty() {
-        for (i, ch) in default_filename.encode_utf16().take(1020).enumerate() {
-            file_buf[i] = ch;
-        }
-    }
+            let filter: Vec<u16> = "OA 离线快照 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0\0"
+                .encode_utf16()
+                .collect();
+            let title = to_wide_nul(if is_save {
+                "导出 OA 离线快照 (.zip)"
+            } else {
+                "选择 OA 离线快照 (.zip)"
+            });
+            let def_ext = to_wide_nul("zip");
 
-    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
-    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-    ofn.lpstrFilter = filter.as_ptr();
-    ofn.nFilterIndex = 1;
-    ofn.lpstrFile = file_buf.as_mut_ptr();
-    ofn.nMaxFile = file_buf.len() as u32;
-    ofn.lpstrTitle = title.as_ptr();
-    ofn.lpstrDefExt = def_ext.as_ptr();
-    ofn.Flags = if is_save {
-        OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR
-    } else {
-        OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
-    };
+            let mut file_buf = vec![0u16; 1024];
+            if !default_name.is_empty() {
+                for (i, ch) in default_name.encode_utf16().take(1020).enumerate() {
+                    file_buf[i] = ch;
+                }
+            }
 
-    let ok = unsafe {
-        if is_save {
-            GetSaveFileNameW(&mut ofn)
-        } else {
-            GetOpenFileNameW(&mut ofn)
-        }
-    };
-    if ok == 0 {
-        return None;
-    }
-    let len = file_buf
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(file_buf.len());
-    if len == 0 {
-        return None;
-    }
-    Some(PathBuf::from(OsString::from_wide(&file_buf[..len])))
+            let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+            ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.nFilterIndex = 1;
+            ofn.lpstrFile = file_buf.as_mut_ptr();
+            ofn.nMaxFile = file_buf.len() as u32;
+            ofn.lpstrTitle = title.as_ptr();
+            ofn.lpstrDefExt = def_ext.as_ptr();
+            ofn.Flags = if is_save {
+                OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR
+            } else {
+                OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+            };
+
+            let ok = unsafe {
+                if is_save {
+                    GetSaveFileNameW(&mut ofn)
+                } else {
+                    GetOpenFileNameW(&mut ofn)
+                }
+            };
+
+            if need_uninit {
+                unsafe { CoUninitialize() };
+            }
+
+            if ok == 0 {
+                return None;
+            }
+            let len = file_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(file_buf.len());
+            if len == 0 {
+                return None;
+            }
+            Some(PathBuf::from(OsString::from_wide(&file_buf[..len])))
+        })
+        .ok()?
+        .join()
+        .ok()
+        .flatten()
 }
