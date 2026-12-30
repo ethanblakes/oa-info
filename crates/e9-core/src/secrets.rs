@@ -22,7 +22,7 @@ const PROBE_USER: &str = "__probe__";
 /// 探针写入的固定哨兵值（非凭证）。
 const PROBE_VALUE: &str = "__probe_value__";
 
-/// 凭证种类：每环境两条条目 + 全局 AI 识图 API Key。
+/// 凭证种类：每环境两条条目 + 全局 AI 识图 API Key + 客户 SVN 认证凭证。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SecretKind {
     /// 登录密码。
@@ -31,6 +31,8 @@ pub enum SecretKind {
     Cookies,
     /// 验证码 AI 识图 OpenAI 兼容 API Key（配合 `"__global__"` 使用）。
     AiApiKey,
+    /// 客户代码仓 SVN 认证凭证（JSON `{username, password}`，按 customer_id 存储）。
+    SvnAuth,
 }
 
 impl SecretKind {
@@ -40,6 +42,7 @@ impl SecretKind {
             Self::Password => "password",
             Self::Cookies => "cookies",
             Self::AiApiKey => "ai_api_key",
+            Self::SvnAuth => "svn_auth",
         }
     }
 }

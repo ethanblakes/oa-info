@@ -33,6 +33,7 @@ use e9_core::query::{
 use e9_core::secrets::{SecretKind, SecretStore};
 use e9_core::session::{self, ReloginCoordinator};
 use e9_core::snapshot::OfflineSnapshot;
+use e9_core::svn::{self, SvnCreds, SvnError};
 use e9_core::write_ops::{self, CustomActionParam};
 use e9_core::{E9Error, OaClient};
 use serde_json::{json, Value};
@@ -120,6 +121,27 @@ pub struct BusinessApprovalTicket {
     pub kind: BusinessApprovalKind,
 }
 
+/// UI 侧可见的 SVN 账号密码认证请求快照。
+#[derive(Debug, Clone)]
+pub struct SvnAuthTicket {
+    pub id: u64,
+    pub customer_name: String,
+    pub svn_url: String,
+}
+
+/// 桌面端用户提交的 SVN 认证结果（None 表示取消）。
+#[derive(Debug, Clone)]
+pub struct SvnAuthSubmission {
+    pub creds: SvnCreds,
+    pub save: bool,
+}
+
+struct PendingSvnAuth {
+    id: u64,
+    ticket: SvnAuthTicket,
+    result: Arc<(Mutex<Option<Option<SvnAuthSubmission>>>, Condvar)>,
+}
+
 struct PendingBusinessApproval {
     id: u64,
     kind: BusinessApprovalKind,
@@ -136,7 +158,7 @@ pub struct McpRegistry {
     degraded: Arc<RwLock<HashMap<String, String>>>,
     /// E10 环境的可切换租户缓存（env_id -> 租户列表，与桌面端共享）。
     e10_tenants: Arc<RwLock<HashMap<String, Vec<e10::E10Tenant>>>>,
-    /// 钥匙串句柄（用于 MCP 侧无验证码静默重登）。
+    /// 钥匙串句柄（用于 MCP 侧无验证码静默重登与 SVN 凭证读取）。
     secrets: Arc<RwLock<Option<Arc<SecretStore>>>>,
     /// 跨线程共享的静默重登协调器（单飞锁 + 防锁号熔断）。
     relogin: Arc<ReloginCoordinator>,
@@ -146,6 +168,8 @@ pub struct McpRegistry {
     business_perms: Arc<RwLock<BusinessDataPermissions>>,
     /// 待桌面端用户审批的业务数据请求队列。
     pending_approvals: Arc<Mutex<VecDeque<PendingBusinessApproval>>>,
+    /// 待桌面端用户输入账号密码的 SVN 认证队列。
+    pending_svn_auths: Arc<Mutex<VecDeque<PendingSvnAuth>>>,
     /// 审批单号递增序列。
     next_approval_id: Arc<AtomicU64>,
 }
@@ -342,6 +366,210 @@ impl McpRegistry {
             BusinessApprovalKind::EnableScope { scope, reason },
             &notify_body,
         )
+    }
+
+    /// 桌面端轮询队首待认证的 SVN 凭证请求。
+    pub fn peek_pending_svn_auth(&self) -> Option<SvnAuthTicket> {
+        self.pending_svn_auths
+            .lock()
+            .ok()
+            .and_then(|q| q.front().map(|item| item.ticket.clone()))
+    }
+
+    /// 桌面端提交或取消 SVN 账号密码认证并唤醒等待中的 MCP 线程。
+    pub fn resolve_pending_svn_auth(&self, id: u64, submission: Option<SvnAuthSubmission>) {
+        let popped = self.pending_svn_auths.lock().ok().and_then(|mut q| {
+            let pos = q.iter().position(|item| item.id == id)?;
+            q.remove(pos)
+        });
+        if let Some(item) = popped {
+            let (lock, cvar) = &*item.result;
+            if let Ok(mut g) = lock.lock() {
+                *g = Some(submission);
+                cvar.notify_all();
+            }
+        }
+    }
+
+    /// 根据参数解析目标 SVN 仓库信息：支持传 `svn_url`、`customer`（ID 或名称）或 `env_id`（自动反查关联客户卡片）。
+    fn resolve_svn_target(&self, args: &Value) -> Result<(String, String, String), String> {
+        if let Some(raw_url) = args
+            .get("svn_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let key = format!("svn_url:{}", raw_url.trim_end_matches('/'));
+            return Ok((key, "自定义 SVN 仓库".to_string(), raw_url.to_string()));
+        }
+
+        let customers = self.list_customers();
+        if let Some(cust_q) = args
+            .get("customer")
+            .or_else(|| args.get("customer_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let found = customers
+                .iter()
+                .find(|c| c.id == cust_q || c.name == cust_q)
+                .or_else(|| {
+                    let q_lower = cust_q.to_lowercase();
+                    customers
+                        .iter()
+                        .find(|c| c.name.to_lowercase().contains(&q_lower))
+                })
+                .ok_or_else(|| {
+                    format!("未找到客户「{cust_q}」。请先调用 e9_list_customers 查看已维护的客户卡片与 SVN 地址。")
+                })?;
+            let url = found.svn_url.trim();
+            if url.is_empty() {
+                return Err(format!("客户「{}」的卡片未填写 SVN 地址。", found.name));
+            }
+            return Ok((found.id.clone(), found.name.clone(), url.to_string()));
+        }
+
+        let env_id = args.get("env_id").and_then(Value::as_str);
+        if let Ok(conn) = self.resolve(env_id) {
+            if let Some(cid) = conn.customer_id.as_deref() {
+                if let Some(c) = customers.iter().find(|card| card.id == cid) {
+                    let url = c.svn_url.trim();
+                    if !url.is_empty() {
+                        return Ok((c.id.clone(), c.name.clone(), url.to_string()));
+                    }
+                    return Err(format!(
+                        "环境「{}」关联的客户「{}」未填写 SVN 地址。",
+                        conn.name, c.name
+                    ));
+                }
+            }
+            return Err(format!(
+                "环境「{}」尚未关联客户卡片或未配置 SVN 地址；请传入 customer（客户名/ID）或 svn_url。",
+                conn.name
+            ));
+        }
+
+        // 若未指定任何参数且恰好只有一个配了 SVN 的客户卡片，自动选用它
+        let svn_customers: Vec<&CustomerCard> = customers
+            .iter()
+            .filter(|c| !c.svn_url.trim().is_empty())
+            .collect();
+        if svn_customers.len() == 1 {
+            let c = svn_customers[0];
+            return Ok((c.id.clone(), c.name.clone(), c.svn_url.trim().to_string()));
+        }
+
+        Err("请传入 customer（客户名称或 ID）、env_id 或 svn_url 指定要查询的 SVN 仓库。可先调用 e9_list_customers 查看。".to_string())
+    }
+
+    fn load_saved_svn_creds(&self, customer_key: &str) -> Option<SvnCreds> {
+        let secrets = self.secrets.read().ok()?.clone()?;
+        let raw = secrets.get(customer_key, SecretKind::SvnAuth).ok()??;
+        serde_json::from_str::<SvnCreds>(&raw).ok()
+    }
+
+    fn save_svn_creds(&self, customer_key: &str, creds: &SvnCreds) {
+        if let Some(secrets) = self.secrets.read().ok().and_then(|g| g.clone()) {
+            if let Ok(json_str) = serde_json::to_string(creds) {
+                let _ = secrets.set(customer_key, SecretKind::SvnAuth, &json_str);
+            }
+        }
+    }
+
+    fn wait_for_svn_auth(
+        &self,
+        customer_name: &str,
+        svn_url: &str,
+    ) -> Result<SvnAuthSubmission, String> {
+        let id = self.next_approval_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let result = Arc::new((Mutex::new(None::<Option<SvnAuthSubmission>>), Condvar::new()));
+        let ticket = SvnAuthTicket {
+            id,
+            customer_name: customer_name.to_string(),
+            svn_url: svn_url.to_string(),
+        };
+        {
+            let mut q = self
+                .pending_svn_auths
+                .lock()
+                .map_err(|_| "SVN 认证队列不可用".to_string())?;
+            q.push_back(PendingSvnAuth {
+                id,
+                ticket,
+                result: Arc::clone(&result),
+            });
+        }
+
+        crate::tray::notify(
+            "SVN 仓库需要账号密码验证",
+            &format!("智能体正在读取「{customer_name}」的 SVN 代码，请在桌面端输入 SVN 账号密码。"),
+        );
+        crate::tray::bring_main_window_to_front();
+
+        let (lock, cvar) = &*result;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| "SVN 认证状态读取失败".to_string())?;
+        let timeout = Duration::from_secs(APPROVAL_WAIT_TIMEOUT_SECS);
+        while guard.is_none() {
+            let (g, wait_res) = cvar
+                .wait_timeout(guard, timeout)
+                .map_err(|_| "SVN 认证等待中断".to_string())?;
+            guard = g;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        let outcome = guard.take();
+        drop(guard);
+
+        match outcome {
+            Some(Some(sub)) => Ok(sub),
+            Some(None) => Err(format!(
+                "用户已取消「{customer_name}」的 SVN 账号密码验证。"
+            )),
+            None => {
+                if let Ok(mut q) = self.pending_svn_auths.lock() {
+                    if let Some(pos) = q.iter().position(|item| item.id == id) {
+                        q.remove(pos);
+                    }
+                }
+                Err(format!(
+                    "等待用户在桌面端输入 SVN 账号密码超时（{APPROVAL_WAIT_TIMEOUT_SECS} 秒）。"
+                ))
+            }
+        }
+    }
+
+    /// 执行只读 SVN 操作：优先复用已保存钥匙串凭证或小乌龟本地缓存；认证失败时自动弹窗请求用户输入并可选保存。
+    fn run_svn_with_auth<T>(
+        &self,
+        customer_key: &str,
+        customer_name: &str,
+        svn_url: &str,
+        mut op: impl FnMut(Option<&SvnCreds>) -> svn::SvnResult<T>,
+    ) -> Result<T, String> {
+        let saved = self.load_saved_svn_creds(customer_key);
+        match op(saved.as_ref()) {
+            Ok(val) => Ok(val),
+            Err(SvnError::AuthRequired(_)) => {
+                let sub = self.wait_for_svn_auth(customer_name, svn_url)?;
+                match op(Some(&sub.creds)) {
+                    Ok(val) => {
+                        if sub.save {
+                            self.save_svn_creds(customer_key, &sub.creds);
+                        }
+                        Ok(val)
+                    }
+                    Err(SvnError::AuthRequired(e2)) => {
+                        Err(format!("SVN 账号或密码验证失败，请核对后重试：{e2}"))
+                    }
+                    Err(other) => Err(format!("SVN 查询失败：{other}")),
+                }
+            }
+            Err(other) => Err(format!("SVN 查询失败：{other}")),
+        }
     }
 
     /// 获取共享的静默重登协调器（供 RootView 复用）。
@@ -1443,6 +1671,70 @@ fn tool_definitions() -> Vec<Value> {
                 "required": ["scope", "reason"]
             }
         }),
+        json!({
+            "name": "e9_svn_list",
+            "description": "【只读·免检出】列出指定客户 SVN 仓库的目录内容（无需本地 checkout）。自动复用本机 TortoiseSVN（小乌龟）已保存的登录态；若未登录会自动在 oa-info 桌面端弹出 SVN 账号密码验证框并支持保存至系统钥匙串。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "customer": { "type": "string", "description": "可选。客户名称或 ID（见 e9_list_customers）。" },
+                    "env_id": { "type": "string", "description": "可选。OA 环境 ID 或名称，自动反查关联客户卡片的 SVN 地址。" },
+                    "svn_url": { "type": "string", "description": "可选。直接指定 SVN 仓库根地址（优先于 customer/env_id）。" },
+                    "subpath": { "type": "string", "description": "可选。仓库内相对子目录路径，留空列根目录。" },
+                    "recursive": { "type": "boolean", "description": "可选。是否递归列出所有子目录，默认 false。" },
+                    "max_entries": { "type": "integer", "description": "可选。最多返回条数，默认 100，最大 500。" }
+                }
+            }
+        }),
+        json!({
+            "name": "e9_svn_find_files",
+            "description": "【只读·免检出】按文件名或 Java 类名（支持全限定名如 com.sxebu.bip.action.BipSyncAction 或简称）在客户 SVN 仓库中检索匹配的代码文件路径（内置 5 分钟目录树缓存，快速定位后配合 e9_svn_read_file 读取源码）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "keyword": { "type": "string", "description": "必填。文件名、路径片段或 Java 类名关键词。" },
+                    "customer": { "type": "string", "description": "可选。客户名称或 ID。" },
+                    "env_id": { "type": "string", "description": "可选。OA 环境 ID 或名称（自动反查客户卡片 SVN 地址）。" },
+                    "svn_url": { "type": "string", "description": "可选。直接指定 SVN 地址。" },
+                    "subpath": { "type": "string", "description": "可选。限定搜索的子目录前缀。" },
+                    "max_results": { "type": "integer", "description": "可选。最多返回匹配路径数，默认 50，最大 200。" }
+                },
+                "required": ["keyword"]
+            }
+        }),
+        json!({
+            "name": "e9_svn_read_file",
+            "description": "【只读·免检出】直接读取客户 SVN 仓库中指定代码文件的内容（支持按行号范围切片和指定历史版本号 revision），自动跳过二进制文件并附带行号。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file_path": { "type": "string", "description": "必填。文件在 SVN 仓库中的相对路径（可先由 e9_svn_find_files 获取）。" },
+                    "customer": { "type": "string", "description": "可选。客户名称或 ID。" },
+                    "env_id": { "type": "string", "description": "可选。OA 环境 ID 或名称。" },
+                    "svn_url": { "type": "string", "description": "可选。直接指定 SVN 地址。" },
+                    "revision": { "type": "string", "description": "可选。指定 SVN 版本号（如 \"18422\"），留空读 HEAD 最新版。" },
+                    "start_line": { "type": "integer", "description": "可选。起始行号（1 起），默认 1。" },
+                    "end_line": { "type": "integer", "description": "可选。结束行号（默认最多返回 300 行）。" }
+                },
+                "required": ["file_path"]
+            }
+        }),
+        json!({
+            "name": "e9_svn_log",
+            "description": "【只读·免检出】查询客户 SVN 仓库或指定文件的最近提交日志（修订号、提交人、时间、提交备注与变更文件清单）；若传入 diff_revision，则直接返回该次修订的代码改动 Diff。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "customer": { "type": "string", "description": "可选。客户名称或 ID。" },
+                    "env_id": { "type": "string", "description": "可选。OA 环境 ID 或名称。" },
+                    "svn_url": { "type": "string", "description": "可选。直接指定 SVN 地址。" },
+                    "subpath": { "type": "string", "description": "可选。限定查询的文件或目录相对路径，留空查整个仓库。" },
+                    "limit": { "type": "integer", "description": "可选。返回最近提交条数，默认 10，最大 50。" },
+                    "include_changed_paths": { "type": "boolean", "description": "可选。是否包含每次提交的变更文件列表（-v），默认 true。" },
+                    "diff_revision": { "type": "string", "description": "可选。若指定修订号（如 \"18422\"），直接返回该次提交的代码 Diff。" }
+                }
+            }
+        }),
     ]
 }
 
@@ -2453,6 +2745,80 @@ fn call_tool(name: &str, args: &Value, registry: &McpRegistry) -> (bool, String)
                     scope.title()
                 ))
             }
+        })(),
+        "e9_svn_list" => (|| {
+            let (ckey, cname, url) = registry.resolve_svn_target(args)?;
+            let subpath = args.get("subpath").and_then(Value::as_str).unwrap_or("");
+            let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+            let max_entries = args
+                .get("max_entries")
+                .and_then(Value::as_u64)
+                .unwrap_or(100) as usize;
+            let mut val = registry.run_svn_with_auth(&ckey, &cname, &url, |creds| {
+                svn::svn_list(&url, subpath, recursive, max_entries, creds)
+            })?;
+            val["customer"] = Value::String(cname);
+            Ok(val)
+        })(),
+        "e9_svn_find_files" => (|| {
+            let (ckey, cname, url) = registry.resolve_svn_target(args)?;
+            let keyword = args
+                .get("keyword")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 keyword".to_string())?;
+            let subpath = args.get("subpath").and_then(Value::as_str).unwrap_or("");
+            let max_results = args
+                .get("max_results")
+                .and_then(Value::as_u64)
+                .unwrap_or(50) as usize;
+            let mut val = registry.run_svn_with_auth(&ckey, &cname, &url, |creds| {
+                svn::svn_find_files(&url, keyword, subpath, max_results, creds)
+            })?;
+            val["customer"] = Value::String(cname);
+            Ok(val)
+        })(),
+        "e9_svn_read_file" => (|| {
+            let (ckey, cname, url) = registry.resolve_svn_target(args)?;
+            let file_path = args
+                .get("file_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 file_path".to_string())?;
+            let revision = args.get("revision").and_then(Value::as_str);
+            let start_line = args
+                .get("start_line")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let end_line = args
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let mut val = registry.run_svn_with_auth(&ckey, &cname, &url, |creds| {
+                svn::svn_read_file(&url, file_path, revision, start_line, end_line, creds)
+            })?;
+            val["customer"] = Value::String(cname);
+            Ok(val)
+        })(),
+        "e9_svn_log" => (|| {
+            let (ckey, cname, url) = registry.resolve_svn_target(args)?;
+            let subpath = args.get("subpath").and_then(Value::as_str).unwrap_or("");
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+            let include_changed_paths = args
+                .get("include_changed_paths")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let diff_revision = args.get("diff_revision").and_then(Value::as_str);
+            let mut val = registry.run_svn_with_auth(&ckey, &cname, &url, |creds| {
+                svn::svn_log(
+                    &url,
+                    subpath,
+                    limit,
+                    include_changed_paths,
+                    diff_revision,
+                    creds,
+                )
+            })?;
+            val["customer"] = Value::String(cname);
+            Ok(val)
         })(),
         other => Err(format!("未知工具：{other}")),
     };

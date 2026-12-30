@@ -32,7 +32,7 @@ use gpui_kit::{div, Context, Entity, RenderImage, SharedString, Window};
 
 use crate::mcp::{
     short_conn_error, BusinessApprovalKind, ConnectionBackend, LiveConnection, McpRegistry,
-    McpServerInfo,
+    McpServerInfo, SvnAuthSubmission, SvnAuthTicket,
 };
 use crate::query_state::{QueryBackEntry, QueryView, QueryWorkbenchState};
 use crate::ui;
@@ -289,6 +289,17 @@ pub struct BusinessDataCallPromptState {
     pub params_preview: String,
 }
 
+/// SVN 账号密码验证弹窗状态（远程读取客户 SVN 源码认证失败时自动弹出）。
+pub struct SvnAuthPromptState {
+    pub ticket_id: u64,
+    pub customer_name: String,
+    pub svn_url: String,
+    pub username: Entity<InputState>,
+    pub password: Entity<InputState>,
+    pub save: bool,
+    pub error: Option<SharedString>,
+}
+
 /// 应用根视图：持有配置/钥匙串/各环境会话与全部 UI 状态。
 pub struct RootView {
     /// 非敏感配置（config.json）。
@@ -359,6 +370,10 @@ pub struct RootView {
     business_data_consent_gen: u64,
     /// AI 单次业务数据调用审批弹窗（未开启免询问时每次调用弹出）。
     pub business_data_call_prompt: Option<BusinessDataCallPromptState>,
+    /// 待在 render 阶段初始化输入框的 SVN 认证票据。
+    pub pending_svn_auth_ticket: Option<SvnAuthTicket>,
+    /// SVN 账号密码验证弹窗状态。
+    pub svn_auth_prompt: Option<SvnAuthPromptState>,
 }
 
 impl RootView {
@@ -425,6 +440,8 @@ impl RootView {
             business_data_consent: None,
             business_data_consent_gen: 0,
             business_data_call_prompt: None,
+            pending_svn_auth_ticket: None,
+            svn_auth_prompt: None,
         };
         // 启动时自动重新挂载已保存的离线快照 .zip
         let saved_paths = this.config.offline_snapshots.clone();
@@ -911,7 +928,69 @@ impl RootView {
         cx.notify();
     }
 
-    /// 后台轮询 MCP 业务数据审批队列（每 200ms 检查一次），及时弹出单次审批或 5 秒免责声明框。
+    /// 取消 SVN 账号密码验证弹窗。
+    pub fn on_svn_auth_cancel(&mut self, cx: &mut Context<Self>) {
+        self.pending_svn_auth_ticket = None;
+        if let Some(p) = self.svn_auth_prompt.take() {
+            self.mcp_registry.resolve_pending_svn_auth(p.ticket_id, None);
+        }
+        cx.notify();
+    }
+
+    /// 提交 SVN 账号密码验证弹窗（唤醒等待中的 MCP 线程重试）。
+    pub fn on_svn_auth_submit(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.svn_auth_prompt.as_ref() else {
+            return;
+        };
+        let username = p.username.read(cx).value().trim().to_string();
+        let password = p.password.read(cx).value().to_string();
+        if username.is_empty() || password.is_empty() {
+            if let Some(p_mut) = self.svn_auth_prompt.as_mut() {
+                p_mut.error = Some("请输入完整的 SVN 账号和密码。".into());
+            }
+            cx.notify();
+            return;
+        }
+        let ticket_id = p.ticket_id;
+        let save = p.save;
+        self.svn_auth_prompt = None;
+        self.pending_svn_auth_ticket = None;
+        self.mcp_registry.resolve_pending_svn_auth(
+            ticket_id,
+            Some(SvnAuthSubmission {
+                creds: e9_core::svn::SvnCreds { username, password },
+                save,
+            }),
+        );
+        cx.notify();
+    }
+
+    /// 在 render 阶段（拥有 Window 句柄时）消费待初始化的 SVN 认证票据，构建输入框。
+    fn sync_pending_svn_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.svn_auth_prompt.is_some() {
+            return;
+        }
+        let Some(ticket) = self.pending_svn_auth_ticket.take() else {
+            return;
+        };
+        let username = cx.new(|cx| InputState::new(window, cx).placeholder("SVN 账号"));
+        let password = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("SVN 密码")
+        });
+        self.svn_auth_prompt = Some(SvnAuthPromptState {
+            ticket_id: ticket.id,
+            customer_name: ticket.customer_name,
+            svn_url: ticket.svn_url,
+            username,
+            password,
+            save: true,
+            error: None,
+        });
+    }
+
+    /// 后台轮询 MCP 业务数据审批队列与 SVN 认证队列（每 200ms 检查一次）。
     fn start_business_data_approval_poller(&mut self, cx: &mut Context<Self>) {
         let registry = self.mcp_registry.clone();
         cx.spawn(async move |this, cx| loop {
@@ -919,8 +998,27 @@ impl RootView {
                 .timer(Duration::from_millis(200))
                 .await;
             let ticket = registry.peek_pending_approval();
+            let svn_ticket = registry.peek_pending_svn_auth();
             let alive = this
                 .update(cx, |view, cx| {
+                    // 清理已超时的 SVN 认证弹窗
+                    if let Some(p) = &view.svn_auth_prompt {
+                        let still_waiting = svn_ticket
+                            .as_ref()
+                            .map(|t| t.id == p.ticket_id)
+                            .unwrap_or(false);
+                        if !still_waiting {
+                            view.svn_auth_prompt = None;
+                            cx.notify();
+                        }
+                    }
+                    if view.svn_auth_prompt.is_none() && view.pending_svn_auth_ticket.is_none() {
+                        if let Some(st) = svn_ticket {
+                            view.pending_svn_auth_ticket = Some(st);
+                            cx.notify();
+                        }
+                    }
+
                     // 若当前弹窗对应的票据已超时被 MCP 侧清理，自动关闭失效弹窗
                     if let Some(prompt) = &view.business_data_call_prompt {
                         let still_waiting = ticket
@@ -4213,6 +4311,7 @@ impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_pending_input(window, cx);
         self.query.sync_pending_inputs(window, cx);
+        self.sync_pending_svn_auth(window, cx);
         let header = ui::app_shell::render_header(self, cx);
         let footer = ui::app_shell::render_footer(self, cx);
         let base = match self.mode {
@@ -4231,6 +4330,7 @@ impl Render for RootView {
         let business_data_manager = ui::business_data_dialog::render_manager(self, cx);
         let business_data_consent = ui::business_data_dialog::render_consent(self, cx);
         let business_data_call_prompt = ui::business_data_dialog::render_call_prompt(self, cx);
+        let svn_auth_dialog = ui::svn_auth_dialog::render(self, cx);
         div()
             .relative()
             .size_full()
@@ -4251,6 +4351,7 @@ impl Render for RootView {
             .children(business_data_manager)
             .children(business_data_consent)
             .children(business_data_call_prompt)
+            .children(svn_auth_dialog)
     }
 }
 

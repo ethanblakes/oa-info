@@ -29,6 +29,7 @@ pub mod rsa;
 pub mod secrets;
 pub mod session;
 pub mod snapshot;
+pub mod svn;
 pub mod tls;
 pub mod updater;
 pub mod write_ops;

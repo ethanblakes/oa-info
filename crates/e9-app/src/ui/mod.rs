@@ -20,6 +20,7 @@ pub mod main_view;
 pub mod query_view;
 pub mod settings_view;
 pub mod snapshot_dialog;
+pub mod svn_auth_dialog;
 pub mod theme;
 pub mod update_dialog;
 
