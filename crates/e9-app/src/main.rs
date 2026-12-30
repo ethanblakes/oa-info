@@ -79,7 +79,7 @@ fn main() {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("OA 信息采集".into()),
+                    title: Some("oa-info".into()),
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(960.), px(640.))),

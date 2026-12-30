@@ -344,8 +344,6 @@ pub struct RootView {
     pub captcha_ai_editor: Option<CaptchaAiEditorState>,
     /// 验证码 AI 识别代数（防旧图回调覆盖新验证码）。
     captcha_ai_gen: u64,
-    /// 应用极简几何 Logo（用于顶栏品牌标识）。
-    pub app_logo: Option<Arc<RenderImage>>,
     /// 业务数据权限管理弹窗是否打开。
     pub business_data_manager_open: bool,
     /// 设置中心当前选中的左侧分类。
@@ -417,7 +415,6 @@ impl RootView {
             update_dialog: None,
             captcha_ai_editor: None,
             captcha_ai_gen: 0,
-            app_logo: decode_png_bgra(include_bytes!("../assets/icon.png")).ok(),
             business_data_manager_open: false,
             settings_tab: SettingsTab::McpAndSecurity,
             business_data_consent: None,

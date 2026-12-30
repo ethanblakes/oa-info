@@ -219,9 +219,9 @@ mod imp {
                 nid.hIcon = hicon;
 
                 let tip = if mcp_url.is_empty() {
-                    "OA 信息采集".to_string()
+                    "oa-info".to_string()
                 } else {
-                    format!("OA 信息采集 · MCP: {mcp_url}")
+                    format!("oa-info · MCP: {mcp_url}")
                 };
                 let tip_wide: Vec<u16> = tip.encode_utf16().take(127).collect();
                 for (i, ch) in tip_wide.iter().enumerate() {

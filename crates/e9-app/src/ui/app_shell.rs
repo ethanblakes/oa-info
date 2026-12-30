@@ -5,7 +5,7 @@
 //! - 底栏（28px）：低饱和度实时遥测条，承载 MCP 地址一键复制、在线环境数、保活、写入/业务数据权限与版本号。
 
 use gpui_kit::prelude::*;
-use gpui_kit::{div, img, px, rgb, Context, Div, ImageSource, SharedString};
+use gpui_kit::{div, px, rgb, Context, Div, SharedString};
 
 use crate::app_state::{Mode, RootView, SettingsTab};
 use crate::ui::theme::{
@@ -32,29 +32,6 @@ pub fn render_header(root: &RootView, cx: &mut Context<RootView>) -> Div {
     let is_main_tab = root.mode == Mode::Main;
     let is_customer_tab = root.mode == Mode::Customers;
     let is_settings_tab = root.mode == Mode::Settings;
-
-    // 品牌标识：极简几何 Logo + 克制字标
-    let mut brand = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.))
-        .pr(px(12.))
-        .mr(px(4.))
-        .border_r_1()
-        .border_color(rgb(BORDER_SUBTLE));
-
-    if let Some(logo) = root.app_logo.clone() {
-        brand = brand.child(img(ImageSource::Render(logo)).size(px(20.)).rounded(px(5.)));
-    }
-
-    brand = brand.child(
-        div()
-            .text_xs()
-            .font_family("Consolas")
-            .text_color(rgb(TEXT_PRIMARY))
-            .child("oa-info"),
-    );
 
     let nav = div()
         .flex()
@@ -171,7 +148,7 @@ pub fn render_header(root: &RootView, cx: &mut Context<RootView>) -> Div {
         .bg(rgb(SHELL_BG))
         .border_b_1()
         .border_color(rgb(BORDER_SUBTLE))
-        .child(div().flex().flex_row().items_center().child(brand).child(nav))
+        .child(nav)
         .child(right_actions)
 }
 
