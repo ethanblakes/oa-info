@@ -136,6 +136,14 @@ mod imp {
         }
     }
 
+    /// 将主窗口从托盘/后台恢复并置前（用于 MCP 业务数据审批弹窗提醒）。
+    pub fn bring_main_window_to_front() {
+        let main = MAIN_HWND.load(Ordering::SeqCst);
+        if main != 0 {
+            show_window(main);
+        }
+    }
+
     /// 弹出 Windows 系统托盘通知（右下角 Toast / 通知中心）。
     pub fn notify(title: &str, message: &str) {
         let tray_hwnd = TRAY_HWND.load(Ordering::SeqCst);
@@ -315,10 +323,11 @@ mod imp {
     pub fn set_window_icon(_hwnd_raw: isize) {}
     pub fn hide_window(_hwnd_raw: isize) {}
     pub fn show_window(_hwnd_raw: isize) {}
+    pub fn bring_main_window_to_front() {}
     pub fn start_tray(_main_hwnd: isize, _mcp_url: String) {}
     pub fn notify(_title: &str, _message: &str) {}
 }
 
 #[cfg(windows)]
 pub use imp::{hide_window, set_window_icon, start_tray};
-pub use imp::notify;
+pub use imp::{bring_main_window_to_front, notify};

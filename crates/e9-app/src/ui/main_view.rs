@@ -13,25 +13,14 @@ use crate::app_state::RootView;
 use crate::query_state::QueryView;
 use crate::ui::info_row;
 
-const CANVAS_BG: u32 = 0xf8f9fa;
-const SURFACE_WHITE: u32 = 0xffffff;
-const BORDER_SUBTLE: u32 = 0xe5e7eb;
-const BORDER_STRONG: u32 = 0xd1d5db;
-const TEXT_PRIMARY: u32 = 0x18181b;
-const TEXT_MUTED: u32 = 0x71717a;
-const EMERALD: u32 = 0x10b981;
-const EMERALD_DARK: u32 = 0x047857;
-const EMERALD_SOFT: u32 = 0xecfdf5;
-const EMERALD_BORDER: u32 = 0xa7f3d0;
-const AMBER: u32 = 0xf59e0b;
-const AMBER_DARK: u32 = 0xb45309;
-const AMBER_SOFT: u32 = 0xfffbeb;
-const AMBER_BORDER: u32 = 0xfde68a;
-const INDIGO: u32 = 0x6366f1;
-const INDIGO_DARK: u32 = 0x4338ca;
-const INDIGO_SOFT: u32 = 0xeef2ff;
-const INDIGO_BORDER: u32 = 0xc7d2fe;
-const SUB_SURFACE: u32 = 0xf4f4f5;
+use crate::ui::theme::{
+    BORDER_STRONG, BORDER_SUBTLE, CANVAS_BG, OCHRE_BORDER as AMBER_BORDER,
+    OCHRE_DARK as AMBER_DARK, OCHRE_DOT as AMBER, OCHRE_SOFT as AMBER_SOFT,
+    SAGE_BORDER as EMERALD_BORDER, SAGE_DARK as EMERALD_DARK, SAGE_DOT as EMERALD,
+    SAGE_SOFT as EMERALD_SOFT, SLATE_BORDER as INDIGO_BORDER, SLATE_DARK as INDIGO_DARK,
+    SLATE_DOT as INDIGO, SLATE_SOFT as INDIGO_SOFT, SUB_SURFACE, SURFACE_WHITE, TEXT_MUTED,
+    TEXT_PRIMARY,
+};
 
 /// 渲染主工作台视图。
 pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Div {
@@ -564,7 +553,18 @@ fn render_overview(
                                 })),
                         ),
                 )
-                .child(
+                .child({
+                    let write_text = if root.config.mcp_write_enabled {
+                        "写入权限：已开启"
+                    } else {
+                        "写入权限：只读"
+                    };
+                    let bd_count = root.config.business_data.enabled_count();
+                    let bd_text = if bd_count > 0 {
+                        format!("业务数据：已开放 {bd_count}/3 项免询问")
+                    } else {
+                        "业务数据：默认按次审批".to_string()
+                    };
                     div()
                         .flex()
                         .flex_row()
@@ -574,63 +574,35 @@ fn render_overview(
                         .px(px(12.))
                         .py(px(8.))
                         .rounded(px(8.))
-                        .bg(if root.config.mcp_write_enabled {
-                            rgb(AMBER_SOFT)
-                        } else {
-                            rgb(CANVAS_BG)
-                        })
+                        .bg(rgb(CANVAS_BG))
                         .border_1()
-                        .border_color(if root.config.mcp_write_enabled {
-                            rgb(AMBER_BORDER)
-                        } else {
-                            rgb(BORDER_SUBTLE)
-                        })
+                        .border_color(rgb(BORDER_SUBTLE))
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(if root.config.mcp_write_enabled {
-                                            rgb(AMBER_DARK)
-                                        } else {
-                                            rgb(TEXT_PRIMARY)
-                                        })
-                                        .child(if root.config.mcp_write_enabled {
-                                            "MCP 写入权限：已开启（Action 注册/挂载/启停 + 表单 JS 保存）"
-                                        } else {
-                                            "MCP 写入权限：已锁定为只读模式"
-                                        }),
-                                ),
+                                .text_xs()
+                                .text_color(rgb(TEXT_MUTED))
+                                .child(SharedString::from(format!("{write_text}  ·  {bd_text}"))),
                         )
                         .child(
                             div().flex_shrink_0().child(
-                                Button::new("toggle-mcp-write-card")
+                                Button::new("open-mcp-settings-card")
                                     .outline()
                                     .compact()
-                                    .label(if root.config.mcp_write_enabled {
-                                        "切回只读"
-                                    } else {
-                                        "开启写入"
-                                    })
+                                    .label("前往设置")
                                     .on_click(cx.listener(|root, _, _, cx| {
-                                        root.on_toggle_mcp_write(cx);
+                                        root.open_business_data_manager(cx);
                                     })),
                             ),
-                        ),
-                )
+                        )
+                })
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgb(TEXT_MUTED))
                         .child(
-                            "支持工具：e9_list_connections · e9_workflow_overview · e9_get_node_actions · \
-                             e9_get_workflow_form_js · e9_create_custom_action · e9_attach_node_action · \
-                             e9_toggle_node_action · e9_save_workflow_form_js · e9_list_ecode · e9_get_ecode",
+                            "支持工具：e9_list_connections · e9_workflow_overview · e9_get_workflow_request_detail · \
+                             e9_get_cube_record_detail · e9_get_node_actions · e9_get_workflow_form_js · \
+                             e9_get_business_data_permissions · e9_list_ecode · e9_get_ecode",
                         ),
                 ),
         )

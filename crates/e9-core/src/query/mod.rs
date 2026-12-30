@@ -19,8 +19,9 @@ pub mod types;
 pub use catalog::{all_items, count, find, items_in};
 pub use exec::{execute, execute_conditions, resolve_drill_params, ExecuteRequest};
 pub use extras::{
-    decode_workflow_script, get_ecode_file, get_ecode_sys_info, get_ecode_tree, get_mode_form_js,
-    get_node_addin_actions, get_workflow_form_js, get_workflow_node_mode_info, list_ecode_folders,
+    decode_workflow_script, get_cube_record_detail, get_ecode_file, get_ecode_sys_info,
+    get_ecode_tree, get_mode_form_js, get_node_addin_actions, get_workflow_form_js,
+    get_workflow_node_mode_info, get_workflow_request_detail, list_ecode_folders,
     workflow_overview,
 };
 pub use mask::{is_sensitive_key, mask_text, mask_value, MASK};

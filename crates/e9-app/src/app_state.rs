@@ -18,7 +18,7 @@ use e9_core::config::{
     self, AppConfig, CaptchaAiConfig, CustomerCard, Environment, KeepaliveConfig, SystemKind,
     MAX_KEEPALIVE_INTERVAL_SECS, MIN_KEEPALIVE_INTERVAL_SECS,
 };
-use e9_core::query::{Category, ParamKind, QueryItem, QueryOutcome};
+use e9_core::query::{BusinessDataScope, Category, ParamKind, QueryItem, QueryOutcome};
 use e9_core::secrets::{SecretKind, SecretStore};
 use e9_core::session::{
     self, EnvSession, ReloginCoordinator, SilentReloginOutcome, StartupOutcome,
@@ -27,15 +27,17 @@ use e9_core::snapshot::{self, ExportOptions, OfflineSnapshot};
 use e9_core::updater::{self, UpdateInfo};
 use e9_core::{tls, Captcha, E9Error, LoginEngine, OaClient, SessionJar, TrustMode};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{div, Context, Entity, RenderImage, SharedString, Window};
 
-use crate::mcp::{short_conn_error, ConnectionBackend, LiveConnection, McpRegistry, McpServerInfo};
+use crate::mcp::{
+    short_conn_error, BusinessApprovalKind, ConnectionBackend, LiveConnection, McpRegistry,
+    McpServerInfo,
+};
 use crate::query_state::{QueryBackEntry, QueryView, QueryWorkbenchState};
 use crate::ui;
 
-/// 界面模式：环境与登录 / 查询工作台 / 客户与代码仓。
+/// 界面模式：环境与登录 / 查询工作台 / 客户与代码仓 / 设置中心。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// 环境列表与登录中心。
@@ -44,6 +46,19 @@ pub enum Mode {
     Main,
     /// 客户卡片与二开代码仓维护。
     Customers,
+    /// 统一设置中心（AI 与 MCP 权限 / 连接与登录辅助 / 系统与更新）。
+    Settings,
+}
+
+/// 设置中心左侧分类页签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    /// AI 与 MCP 权限（MCP 地址、写入开关、业务数据权限）。
+    McpAndSecurity,
+    /// 连接与登录辅助（全局保活、验证码 AI 识图）。
+    ConnectionAndLogin,
+    /// 系统与更新（版本检测、本地存储安全）。
+    AboutAndUpdate,
 }
 
 /// TLS 信任确认后要重试的原操作。
@@ -248,6 +263,27 @@ pub struct CaptchaAiEditorState {
     pub error: Option<SharedString>,
 }
 
+/// 开启业务数据免询问权限的 5 秒倒计时 + 免责声明确认弹窗状态。
+pub struct BusinessDataConsentState {
+    pub scope: BusinessDataScope,
+    /// 剩余倒计时秒数（5 → 0；仅 0 时允许点击确认开启）。
+    pub countdown_secs: u8,
+    /// 若来自 AI 通过 MCP 发起的开启申请，保存对应审批票据 ID；手动开启则为 None。
+    pub approval_ticket_id: Option<u64>,
+    /// AI 申请开启时填写的用途说明（手动开启为 None）。
+    pub ai_reason: Option<String>,
+}
+
+/// AI 单次业务数据调用审批弹窗状态（未开启免询问时每次调用均弹出）。
+pub struct BusinessDataCallPromptState {
+    pub ticket_id: u64,
+    pub scope: BusinessDataScope,
+    pub tool_name: String,
+    pub env_name: String,
+    pub summary: String,
+    pub params_preview: String,
+}
+
 /// 应用根视图：持有配置/钥匙串/各环境会话与全部 UI 状态。
 pub struct RootView {
     /// 非敏感配置（config.json）。
@@ -308,6 +344,18 @@ pub struct RootView {
     pub captcha_ai_editor: Option<CaptchaAiEditorState>,
     /// 验证码 AI 识别代数（防旧图回调覆盖新验证码）。
     captcha_ai_gen: u64,
+    /// 应用极简几何 Logo（用于顶栏品牌标识）。
+    pub app_logo: Option<Arc<RenderImage>>,
+    /// 业务数据权限管理弹窗是否打开。
+    pub business_data_manager_open: bool,
+    /// 设置中心当前选中的左侧分类。
+    pub settings_tab: SettingsTab,
+    /// 开启业务数据免询问权限的 5 秒倒计时与免责声明确认弹窗。
+    pub business_data_consent: Option<BusinessDataConsentState>,
+    /// 倒计时 ticker 代数（关闭或重新打开时递增以终止旧循环）。
+    business_data_consent_gen: u64,
+    /// AI 单次业务数据调用审批弹窗（未开启免询问时每次调用弹出）。
+    pub business_data_call_prompt: Option<BusinessDataCallPromptState>,
 }
 
 impl RootView {
@@ -336,6 +384,7 @@ impl RootView {
         let relogin = mcp_registry.relogin_coordinator();
         mcp_registry.set_secrets(Arc::clone(&secrets));
         mcp_registry.set_write_enabled(config.mcp_write_enabled);
+        mcp_registry.set_business_data_permissions(config.business_data);
         mcp_registry.set_customers(config.customers.clone());
         mcp_registry.set_environments(config.environments.clone());
         let mut this = Self {
@@ -368,6 +417,12 @@ impl RootView {
             update_dialog: None,
             captcha_ai_editor: None,
             captcha_ai_gen: 0,
+            app_logo: decode_png_bgra(include_bytes!("../assets/icon.png")).ok(),
+            business_data_manager_open: false,
+            settings_tab: SettingsTab::McpAndSecurity,
+            business_data_consent: None,
+            business_data_consent_gen: 0,
+            business_data_call_prompt: None,
         };
         // 启动时自动重新挂载已保存的离线快照 .zip
         let saved_paths = this.config.offline_snapshots.clone();
@@ -395,6 +450,8 @@ impl RootView {
         this.start_keepalive_loop(cx);
         // 若存在有效更新源（构建内置或用户配置），启动时静默检查一次新版本。
         this.check_update_silently(cx);
+        // 启动 MCP 业务数据审批队列轮询，确保 AI 访问受保护业务数据时及时弹出桌面端确认框。
+        this.start_business_data_approval_poller(cx);
         this
     }
 
@@ -712,6 +769,223 @@ impl RootView {
         let cfg = self.config.clone();
         self.persist_config(cfg, cx);
         cx.notify();
+    }
+
+    /// 打开「设置中心」一级视图（可指定初始分类）。
+    pub fn on_open_settings(&mut self, tab: Option<SettingsTab>, cx: &mut Context<Self>) {
+        if let Some(t) = tab {
+            self.settings_tab = t;
+        }
+        self.mode = Mode::Settings;
+        cx.notify();
+    }
+
+    /// 切换设置中心左侧分类。
+    pub fn on_select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.settings_tab = tab;
+        cx.notify();
+    }
+
+    /// 打开「业务数据 AI 访问权限」设置（直接进入设置中心 → AI 与 MCP 权限）。
+    pub fn open_business_data_manager(&mut self, cx: &mut Context<Self>) {
+        self.settings_tab = SettingsTab::McpAndSecurity;
+        self.mode = Mode::Settings;
+        cx.notify();
+    }
+
+    /// 关闭「业务数据 AI 访问权限」管理弹窗。
+    pub fn close_business_data_manager(&mut self, cx: &mut Context<Self>) {
+        self.business_data_manager_open = false;
+        cx.notify();
+    }
+
+    /// 立即关闭某项业务数据免询问权限（关闭无需倒计时，立即生效）。
+    pub fn on_disable_business_data_scope(
+        &mut self,
+        scope: BusinessDataScope,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.business_data.set(scope, false);
+        self.mcp_registry
+            .set_business_data_permissions(self.config.business_data);
+        let cfg = self.config.clone();
+        self.persist_config(cfg, cx);
+        cx.notify();
+    }
+
+    /// 一键关闭全部业务数据免询问权限。
+    pub fn on_disable_all_business_data(&mut self, cx: &mut Context<Self>) {
+        self.config.business_data = Default::default();
+        self.mcp_registry
+            .set_business_data_permissions(self.config.business_data);
+        let cfg = self.config.clone();
+        self.persist_config(cfg, cx);
+        cx.notify();
+    }
+
+    /// 打开「开启业务数据免询问权限」醒目警告 + 5 秒倒计时 + 免责声明确认弹窗。
+    pub fn open_business_data_consent(
+        &mut self,
+        scope: BusinessDataScope,
+        approval_ticket_id: Option<u64>,
+        ai_reason: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.business_data_consent_gen += 1;
+        let gen = self.business_data_consent_gen;
+        self.business_data_consent = Some(BusinessDataConsentState {
+            scope,
+            countdown_secs: 5,
+            approval_ticket_id,
+            ai_reason,
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let keep_going = this
+                .update(cx, |view, cx| {
+                    if view.business_data_consent_gen != gen {
+                        return false;
+                    }
+                    let Some(state) = view.business_data_consent.as_mut() else {
+                        return false;
+                    };
+                    if state.countdown_secs > 0 {
+                        state.countdown_secs -= 1;
+                        cx.notify();
+                    }
+                    state.countdown_secs > 0
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// 取消开启业务数据免询问权限。
+    pub fn on_business_data_consent_cancel(&mut self, cx: &mut Context<Self>) {
+        self.business_data_consent_gen += 1;
+        if let Some(state) = self.business_data_consent.take() {
+            if let Some(ticket_id) = state.approval_ticket_id {
+                self.mcp_registry.resolve_pending_approval(ticket_id, false);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 5 秒倒计时结束后确认开启业务数据免询问权限并落盘配置。
+    pub fn on_business_data_consent_confirm(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.business_data_consent.as_ref() else {
+            return;
+        };
+        if state.countdown_secs > 0 {
+            return;
+        }
+        let scope = state.scope;
+        let ticket_id = state.approval_ticket_id;
+        self.business_data_consent_gen += 1;
+        self.business_data_consent = None;
+
+        self.config.business_data.set(scope, true);
+        self.mcp_registry
+            .set_business_data_permissions(self.config.business_data);
+        let cfg = self.config.clone();
+        self.persist_config(cfg, cx);
+        if let Some(tid) = ticket_id {
+            self.mcp_registry.resolve_pending_approval(tid, true);
+        }
+        cx.notify();
+    }
+
+    /// 处理 AI 单次业务数据访问审批（true = 仅放行本次调用，false = 拒绝）。
+    pub fn on_business_data_call_decision(&mut self, approved: bool, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.business_data_call_prompt.take() {
+            self.mcp_registry
+                .resolve_pending_approval(prompt.ticket_id, approved);
+        }
+        cx.notify();
+    }
+
+    /// 后台轮询 MCP 业务数据审批队列（每 200ms 检查一次），及时弹出单次审批或 5 秒免责声明框。
+    fn start_business_data_approval_poller(&mut self, cx: &mut Context<Self>) {
+        let registry = self.mcp_registry.clone();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let ticket = registry.peek_pending_approval();
+            let alive = this
+                .update(cx, |view, cx| {
+                    // 若当前弹窗对应的票据已超时被 MCP 侧清理，自动关闭失效弹窗
+                    if let Some(prompt) = &view.business_data_call_prompt {
+                        let still_waiting = ticket
+                            .as_ref()
+                            .map(|t| t.id == prompt.ticket_id)
+                            .unwrap_or(false);
+                        if !still_waiting {
+                            view.business_data_call_prompt = None;
+                            cx.notify();
+                        }
+                    }
+                    if let Some(consent) = &view.business_data_consent {
+                        if let Some(tid) = consent.approval_ticket_id {
+                            let still_waiting = ticket
+                                .as_ref()
+                                .map(|t| t.id == tid)
+                                .unwrap_or(false);
+                            if !still_waiting {
+                                view.business_data_consent_gen += 1;
+                                view.business_data_consent = None;
+                                cx.notify();
+                            }
+                        }
+                    }
+
+                    // 若当前没有展示中的审批弹窗且队列有新请求，立即弹出
+                    if view.business_data_call_prompt.is_none()
+                        && view.business_data_consent.is_none()
+                    {
+                        if let Some(t) = ticket {
+                            match t.kind {
+                                BusinessApprovalKind::SingleCall {
+                                    tool_name,
+                                    scope,
+                                    env_name,
+                                    summary,
+                                    params_preview,
+                                } => {
+                                    view.business_data_call_prompt =
+                                        Some(BusinessDataCallPromptState {
+                                            ticket_id: t.id,
+                                            scope,
+                                            tool_name,
+                                            env_name,
+                                            summary,
+                                            params_preview,
+                                        });
+                                    cx.notify();
+                                }
+                                BusinessApprovalKind::EnableScope { scope, reason } => {
+                                    view.open_business_data_consent(
+                                        scope,
+                                        Some(t.id),
+                                        Some(reason),
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        })
+        .detach();
     }
 
     /// 查找环境关联的客户卡片。
@@ -3883,10 +4157,12 @@ impl Render for RootView {
         self.apply_pending_input(window, cx);
         self.query.sync_pending_inputs(window, cx);
         let header = ui::app_shell::render_header(self, cx);
+        let footer = ui::app_shell::render_footer(self, cx);
         let base = match self.mode {
             Mode::Login => ui::login_view::render(self, cx),
             Mode::Main => ui::main_view::render(self, cx),
             Mode::Customers => ui::customer_view::render(self, cx),
+            Mode::Settings => ui::settings_view::render(self, cx),
         };
         let dialog = ui::dialogs::render(self, cx);
         let editor = ui::env_view::render_editor(self, cx);
@@ -3895,15 +4171,19 @@ impl Render for RootView {
         let snapshot_export = ui::snapshot_dialog::render(self, cx);
         let update_dialog = ui::update_dialog::render(self, cx);
         let captcha_ai_editor = ui::captcha_ai_dialog::render(self, cx);
+        let business_data_manager = ui::business_data_dialog::render_manager(self, cx);
+        let business_data_consent = ui::business_data_dialog::render_consent(self, cx);
+        let business_data_call_prompt = ui::business_data_dialog::render_call_prompt(self, cx);
         div()
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .bg(gpui_kit::rgb(ui::theme::CANVAS_BG))
+            .text_color(gpui_kit::rgb(ui::theme::TEXT_PRIMARY))
             .child(header)
             .child(div().flex_1().min_h(gpui_kit::px(0.)).w_full().child(base))
+            .child(footer)
             .children(dialog)
             .children(editor)
             .children(customer_editor)
@@ -3911,6 +4191,9 @@ impl Render for RootView {
             .children(snapshot_export)
             .children(update_dialog)
             .children(captcha_ai_editor)
+            .children(business_data_manager)
+            .children(business_data_consent)
+            .children(business_data_call_prompt)
     }
 }
 

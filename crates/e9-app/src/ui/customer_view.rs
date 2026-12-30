@@ -11,20 +11,12 @@ use gpui_kit::{div, px, rgb, Context, Div, SharedString};
 use crate::app_state::RootView;
 use crate::ui::{dialog_title, field, info_row, overlay};
 
-const CANVAS_BG: u32 = 0xf8f9fa;
-const SURFACE_WHITE: u32 = 0xffffff;
-const BORDER_SUBTLE: u32 = 0xe5e7eb;
-const BORDER_STRONG: u32 = 0xd1d5db;
-const TEXT_PRIMARY: u32 = 0x18181b;
-const TEXT_MUTED: u32 = 0x71717a;
-const SUB_SURFACE: u32 = 0xf4f4f5;
-const EMERALD: u32 = 0x10b981;
-const EMERALD_DARK: u32 = 0x047857;
-const EMERALD_SOFT: u32 = 0xecfdf5;
-const EMERALD_BORDER: u32 = 0xa7f3d0;
-const AMBER: u32 = 0xf59e0b;
-const AMBER_SOFT: u32 = 0xfffbeb;
-const AMBER_BORDER: u32 = 0xfde68a;
+use crate::ui::theme::{
+    BORDER_STRONG, BORDER_SUBTLE, CANVAS_BG, OCHRE_BORDER as AMBER_BORDER, OCHRE_DOT as AMBER,
+    OCHRE_SOFT as AMBER_SOFT, SAGE_BORDER as EMERALD_BORDER, SAGE_DARK as EMERALD_DARK,
+    SAGE_DOT as EMERALD, SAGE_SOFT as EMERALD_SOFT, SUB_SURFACE, SURFACE_WHITE, TEXT_MUTED,
+    TEXT_PRIMARY,
+};
 
 /// 渲染客户与代码仓列表页。
 pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Div {

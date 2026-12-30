@@ -13,20 +13,22 @@
 //!
 //! 安全：仅绑定回环地址 `127.0.0.1`；永不返回密码、Cookie 或 Token；所有查询结果均经 `e9-core` 掩码。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
-use e9_core::config::{CustomerCard, Environment};
+use e9_core::config::{BusinessDataPermissions, CustomerCard, Environment};
 use e9_core::e10::{self, E10_CATALOG};
 use e9_core::query::{
-    all_items, execute, find, get_ecode_file, get_ecode_sys_info, get_ecode_tree, get_mode_form_js,
-    get_node_addin_actions, get_workflow_form_js, get_workflow_node_mode_info, list_ecode_folders,
-    workflow_overview, Category, ExecuteRequest, ParamKind, Pipeline, QueryItem,
+    all_items, business_data_scope_for_query, execute, find, get_cube_record_detail,
+    get_ecode_file, get_ecode_sys_info, get_ecode_tree, get_mode_form_js, get_node_addin_actions,
+    get_workflow_form_js, get_workflow_node_mode_info, get_workflow_request_detail,
+    list_ecode_folders, workflow_overview, BusinessDataScope, Category, ExecuteRequest, ParamKind,
+    Pipeline, QueryItem,
 };
 use e9_core::secrets::{SecretKind, SecretStore};
 use e9_core::session::{self, ReloginCoordinator};
@@ -90,6 +92,40 @@ impl LiveConnection {
     }
 }
 
+/// 单次业务数据审批等待超时时间（秒）。
+const APPROVAL_WAIT_TIMEOUT_SECS: u64 = 120;
+
+/// 待桌面端用户确认的业务数据审批请求类型。
+#[derive(Debug, Clone)]
+pub enum BusinessApprovalKind {
+    /// 单次业务数据查询请求（未开启免询问时每次调用都弹出；同意仅放行当次）。
+    SingleCall {
+        tool_name: String,
+        scope: BusinessDataScope,
+        env_name: String,
+        summary: String,
+        params_preview: String,
+    },
+    /// AI 请求开启某项业务数据免询问权限（必须经用户 5 秒倒计时 + 免责声明确认）。
+    EnableScope {
+        scope: BusinessDataScope,
+        reason: String,
+    },
+}
+
+/// UI 侧可见的待审批请求快照。
+#[derive(Debug, Clone)]
+pub struct BusinessApprovalTicket {
+    pub id: u64,
+    pub kind: BusinessApprovalKind,
+}
+
+struct PendingBusinessApproval {
+    id: u64,
+    kind: BusinessApprovalKind,
+    decision: Arc<(Mutex<Option<bool>>, Condvar)>,
+}
+
 /// 线程安全的 MCP 连接与客户卡片注册表（由 RootView 实时同步）。
 #[derive(Clone, Default)]
 pub struct McpRegistry {
@@ -106,6 +142,12 @@ pub struct McpRegistry {
     relogin: Arc<ReloginCoordinator>,
     /// 是否允许 MCP 执行写入操作（新增/挂载/启停 Action、保存表单 JS）。
     write_enabled: Arc<AtomicBool>,
+    /// 业务数据免询问权限开关（默认全部关闭；仅可由桌面端用户经 5 秒倒计时与免责声明确认后开启）。
+    business_perms: Arc<RwLock<BusinessDataPermissions>>,
+    /// 待桌面端用户审批的业务数据请求队列。
+    pending_approvals: Arc<Mutex<VecDeque<PendingBusinessApproval>>>,
+    /// 审批单号递增序列。
+    next_approval_id: Arc<AtomicU64>,
 }
 
 /// 将临时连接错误转为紧凑的中文状态提示。
@@ -150,6 +192,156 @@ impl McpRegistry {
             );
         }
         Ok(())
+    }
+
+    /// 同步业务数据免询问权限配置（由桌面端加载或确认修改后调用）。
+    pub fn set_business_data_permissions(&self, perms: BusinessDataPermissions) {
+        if let Ok(mut g) = self.business_perms.write() {
+            *g = perms;
+        }
+    }
+
+    /// 读取当前业务数据免询问权限配置。
+    pub fn business_data_permissions(&self) -> BusinessDataPermissions {
+        self.business_perms
+            .read()
+            .map(|g| *g)
+            .unwrap_or_default()
+    }
+
+    /// 桌面端轮询队首待审批请求（不移除，直到用户点击同意/拒绝）。
+    pub fn peek_pending_approval(&self) -> Option<BusinessApprovalTicket> {
+        self.pending_approvals
+            .lock()
+            .ok()
+            .and_then(|q| {
+                q.front().map(|item| BusinessApprovalTicket {
+                    id: item.id,
+                    kind: item.kind.clone(),
+                })
+            })
+    }
+
+    /// 桌面端完成审批并唤醒等待中的 MCP 线程。
+    pub fn resolve_pending_approval(&self, id: u64, approved: bool) {
+        let popped = self.pending_approvals.lock().ok().and_then(|mut q| {
+            let pos = q.iter().position(|item| item.id == id)?;
+            q.remove(pos)
+        });
+        if let Some(item) = popped {
+            let (lock, cvar) = &*item.decision;
+            if let Ok(mut g) = lock.lock() {
+                *g = Some(approved);
+                cvar.notify_all();
+            }
+        }
+    }
+
+    /// 入队审批请求、拉起主窗口并阻塞等待用户决策（最长 120 秒）。
+    fn wait_for_user_approval(&self, kind: BusinessApprovalKind, notify_body: &str) -> Result<bool, String> {
+        let id = self.next_approval_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let decision = Arc::new((Mutex::new(None::<bool>), Condvar::new()));
+        {
+            let mut q = self
+                .pending_approvals
+                .lock()
+                .map_err(|_| "业务数据审批队列不可用".to_string())?;
+            q.push_back(PendingBusinessApproval {
+                id,
+                kind,
+                decision: Arc::clone(&decision),
+            });
+        }
+
+        crate::tray::notify("智能体请求访问 OA 业务数据", notify_body);
+        crate::tray::bring_main_window_to_front();
+
+        let (lock, cvar) = &*decision;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| "业务数据审批状态读取失败".to_string())?;
+        let timeout = Duration::from_secs(APPROVAL_WAIT_TIMEOUT_SECS);
+        while guard.is_none() {
+            let (g, wait_res) = cvar
+                .wait_timeout(guard, timeout)
+                .map_err(|_| "业务数据审批等待中断".to_string())?;
+            guard = g;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        let result = *guard;
+        drop(guard);
+
+        if result.is_none() {
+            // 超时清理队列项
+            if let Ok(mut q) = self.pending_approvals.lock() {
+                if let Some(pos) = q.iter().position(|item| item.id == id) {
+                    q.remove(pos);
+                }
+            }
+            return Err(format!(
+                "等待用户在 oa-info 桌面端确认超时（{APPROVAL_WAIT_TIMEOUT_SECS} 秒），本次业务数据访问已取消。"
+            ));
+        }
+
+        Ok(result.unwrap_or(false))
+    }
+
+    /// 校验并审批单次业务数据调用：
+    /// - 若该分类已在桌面端手动开启免询问，则直接放行；
+    /// - 否则每次调用都在桌面端弹出审批框，仅用户同意后放行当次调用。
+    fn authorize_business_data_call(
+        &self,
+        scope: BusinessDataScope,
+        tool_name: &str,
+        env_name: &str,
+        summary: &str,
+        params_preview: String,
+    ) -> Result<(), String> {
+        if self.business_data_permissions().is_enabled(scope) {
+            return Ok(());
+        }
+        let notify_body = format!("环境「{env_name}」· {summary}，请在窗口中确认是否放行本次查询。");
+        let approved = self.wait_for_user_approval(
+            BusinessApprovalKind::SingleCall {
+                tool_name: tool_name.to_string(),
+                scope,
+                env_name: env_name.to_string(),
+                summary: summary.to_string(),
+                params_preview,
+            },
+            &notify_body,
+        )?;
+        if approved {
+            Ok(())
+        } else {
+            Err(format!(
+                "用户已拒绝本次业务数据访问请求（{} · {}）。请勿绕过或重复静默重试。",
+                scope.title(),
+                summary
+            ))
+        }
+    }
+
+    /// AI 通过 MCP 请求开启某项业务数据免询问权限：
+    /// 不会直接开启，而是在桌面端弹出含 5 秒倒计时与免责声明的确认框由用户决定。
+    fn request_enable_business_data_scope(
+        &self,
+        scope: BusinessDataScope,
+        reason: String,
+    ) -> Result<bool, String> {
+        if self.business_data_permissions().is_enabled(scope) {
+            return Ok(true);
+        }
+        let notify_body = format!(
+            "智能体请求开启「{}」免询问权限，请在桌面端阅读免责声明并确认。",
+            scope.title()
+        );
+        self.wait_for_user_approval(
+            BusinessApprovalKind::EnableScope { scope, reason },
+            &notify_body,
+        )
     }
 
     /// 获取共享的静默重登协调器（供 RootView 复用）。
@@ -1191,6 +1383,66 @@ fn tool_definitions() -> Vec<Value> {
                 "required": ["workflow_id", "node_id", "scripts"]
             }
         }),
+        json!({
+            "name": "e9_get_workflow_request_detail",
+            "description": "【业务数据】查询泛微 E9 指定流程实例（requestid）的完整业务数据：主表字段值（自动关联中文标签与字段名）、所有明细表行数据，以及审批流转意见（loglist）。默认受业务数据权限保护：未在桌面端手动开启「流程监控与流程数据」免询问权限时，每次调用都会在桌面端弹出审批提示，仅用户同意后返回数据。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "env_id": { "type": "string", "description": "可选。目标 E9 环境 ID 或名称。" },
+                    "request_id": { "type": "string", "description": "必填。流程请求 ID（requestid），可先通过 e9_query(query_id=\"wf.monitor.list\") 检索获取。" },
+                    "include_details": { "type": "boolean", "description": "可选。是否同时拉取所有明细表行数据，默认 true。" },
+                    "include_logs": { "type": "boolean", "description": "可选。是否同时拉取审批流转意见，默认 true。" },
+                    "include_raw": { "type": "boolean", "description": "可选。是否附带原始 maindata JSON，默认 false。" }
+                },
+                "required": ["request_id"]
+            }
+        }),
+        json!({
+            "name": "e9_get_cube_record_detail",
+            "description": "【业务数据】查询泛微 E9 建模台账单条记录（billid）的卡片详情数据：主表字段值（含中文标签与字段名）及明细表行数据。若未传 mode_id/form_id，可传入 custom_id 自动解析。默认受业务数据权限保护：未在桌面端手动开启「建模列表与详情数据」免询问权限时，每次调用都会弹出审批提示。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "env_id": { "type": "string", "description": "可选。目标 E9 环境 ID 或名称。" },
+                    "bill_id": { "type": "string", "description": "必填。建模记录 ID（billid，即 cube.search.list 返回行的 id）。" },
+                    "custom_id": { "type": "string", "description": "可选。建模查询列表 ID（customid）；若未传 mode_id/form_id，提供此项可自动解析。" },
+                    "mode_id": { "type": "string", "description": "可选。建模模块 ID（modeId）。" },
+                    "form_id": { "type": "string", "description": "可选。表单 ID（formId，如 -1190）。" },
+                    "include_details": { "type": "boolean", "description": "可选。是否拉取明细表数据，默认 true。" },
+                    "include_raw": { "type": "boolean", "description": "可选。是否附带原始 mainFields JSON，默认 false。" }
+                },
+                "required": ["bill_id"]
+            }
+        }),
+        json!({
+            "name": "e9_get_business_data_permissions",
+            "description": "查询当前 oa-info 桌面端的「业务数据 AI 访问权限」开关状态（人员信息查询 / 流程监控与流程数据 / 建模列表与详情数据）。未开启免询问的分类在每次调用时均会弹窗请求用户单次许可。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "e9_request_business_data_permission",
+            "description": "向 oa-info 桌面端用户发起「开启某类业务数据免询问权限」的申请。AI 无法自行开启该权限：调用后桌面端将弹出醒目的客户许可提醒、免责声明与 5 秒倒计时，仅当用户完整阅读并等待 5 秒后点击确认才会开启。若只需偶尔查一次数据，建议直接调用查询接口走单次审批，无需申请常开。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["hrm", "workflow_data", "cube_data"],
+                        "description": "必填。要申请开启免询问的业务数据分类：hrm（人员信息查询）、workflow_data（流程监控与流程数据）、cube_data（建模列表与详情数据）。"
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "必填。向用户说明需要访问该类业务数据的具体用途。"
+                    }
+                },
+                "required": ["scope", "reason"]
+            }
+        }),
     ]
 }
 
@@ -1287,6 +1539,24 @@ fn call_tool(name: &str, args: &Value, registry: &McpRegistry) -> (bool, String)
                     };
                     filters.push((k.clone(), s));
                 }
+            }
+            if let Some(scope) = business_data_scope_for_query(item.id) {
+                let preview = if filters.is_empty() {
+                    "（无筛选参数）".to_string()
+                } else {
+                    filters
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                registry.authorize_business_data_call(
+                    scope,
+                    "e9_query",
+                    &conn.name,
+                    &format!("{} ({})", item.title, item.id),
+                    preview,
+                )?;
             }
             let page = args.get("page").and_then(Value::as_u64).unwrap_or(1).max(1) as u32;
             let page_size = args
@@ -2028,6 +2298,162 @@ fn call_tool(name: &str, args: &Value, registry: &McpRegistry) -> (bool, String)
                 })
                 .map_err(|e| format!("保存流程节点布局 JS 失败：{e}"))
         })(),
+        "e9_get_workflow_request_detail" => (|| {
+            let conn = registry.resolve(env_id)?;
+            let request_id = args
+                .get("request_id")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(ToString::to_string)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少必填参数 request_id".to_string())?;
+            let include_details = args
+                .get("include_details")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let include_logs = args
+                .get("include_logs")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let include_raw = args
+                .get("include_raw")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            registry.authorize_business_data_call(
+                BusinessDataScope::WorkflowData,
+                "e9_get_workflow_request_detail",
+                &conn.name,
+                "流程实例详情数据查询",
+                format!(
+                    "request_id={request_id}, include_details={include_details}, include_logs={include_logs}"
+                ),
+            )?;
+            registry
+                .run_with_relogin(&conn, |client| {
+                    get_workflow_request_detail(
+                        client,
+                        &request_id,
+                        include_details,
+                        include_logs,
+                        include_raw,
+                    )
+                })
+                .map_err(|e| format!("获取流程详情数据失败：{e}"))
+        })(),
+        "e9_get_cube_record_detail" => (|| {
+            let conn = registry.resolve(env_id)?;
+            let bill_id = args
+                .get("bill_id")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(ToString::to_string)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少必填参数 bill_id".to_string())?;
+            let custom_id = args.get("custom_id").and_then(|v| {
+                v.as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            });
+            let mode_id = args.get("mode_id").and_then(|v| {
+                v.as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            });
+            let form_id = args.get("form_id").and_then(|v| {
+                v.as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            });
+            let include_details = args
+                .get("include_details")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let include_raw = args
+                .get("include_raw")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            registry.authorize_business_data_call(
+                BusinessDataScope::CubeData,
+                "e9_get_cube_record_detail",
+                &conn.name,
+                "建模卡片详情数据查询",
+                format!(
+                    "bill_id={bill_id}, custom_id={}, mode_id={}, form_id={}",
+                    custom_id.as_deref().unwrap_or(""),
+                    mode_id.as_deref().unwrap_or(""),
+                    form_id.as_deref().unwrap_or("")
+                ),
+            )?;
+            registry
+                .run_with_relogin(&conn, |client| {
+                    get_cube_record_detail(
+                        client,
+                        mode_id.as_deref(),
+                        form_id.as_deref(),
+                        &bill_id,
+                        custom_id.as_deref(),
+                        include_details,
+                        include_raw,
+                    )
+                })
+                .map_err(|e| format!("获取建模详情数据失败：{e}"))
+        })(),
+        "e9_get_business_data_permissions" => {
+            let perms = registry.business_data_permissions();
+            let scopes: Vec<Value> = BusinessDataScope::ALL
+                .iter()
+                .map(|s| {
+                    let enabled = perms.is_enabled(*s);
+                    json!({
+                        "scope": s.id(),
+                        "title": s.title(),
+                        "description": s.description(),
+                        "direct_access_enabled": enabled,
+                        "mode": if enabled { "direct_allowed" } else { "ask_every_time" },
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "scopes": scopes,
+                "note": "direct_access_enabled=false 表示未开启免询问，每次调用对应业务数据接口均需桌面端用户单次确认；AI 不可绕过权限控制。",
+            }))
+        }
+        "e9_request_business_data_permission" => (|| {
+            let scope_raw = args
+                .get("scope")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 scope（hrm / workflow_data / cube_data）".to_string())?;
+            let scope = BusinessDataScope::from_id(scope_raw).ok_or_else(|| {
+                format!("未知的 scope「{scope_raw}」，仅支持 hrm / workflow_data / cube_data")
+            })?;
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少必填参数 reason（请说明访问业务数据的用途）".to_string())?
+                .to_string();
+            let approved = registry.request_enable_business_data_scope(scope, reason)?;
+            if approved {
+                Ok(json!({
+                    "scope": scope.id(),
+                    "title": scope.title(),
+                    "direct_access_enabled": true,
+                    "message": format!("用户已阅读免责声明并通过 5 秒确认，现已开启「{}」免询问访问权限。", scope.title()),
+                }))
+            } else {
+                Err(format!(
+                    "用户已拒绝开启「{}」免询问权限。您仍可在必要时直接调用对应查询接口，每次调用将由用户逐次确认。",
+                    scope.title()
+                ))
+            }
+        })(),
         other => Err(format!("未知工具：{other}")),
     };
 
@@ -2095,6 +2521,8 @@ fn describe_query_item(item: &QueryItem) -> Value {
         "title": item.title,
         "category": item.category.id(),
         "category_title": item.category.title(),
+        "is_business_data": item.is_business_data(),
+        "business_data_scope": item.business_data_scope().map(|s| s.id()),
         "pipeline_type": ptype,
         "returns_hint": pdesc,
         "description": item.note,

@@ -556,3 +556,542 @@ fn random_ts() -> u128 {
         .map(|d| d.as_millis())
         .unwrap_or(0)
 }
+
+/// 提取表单字段的展示值（优先 `specialobj[].name`，其次 `value`）。
+fn extract_field_display(field_val: &Value) -> (String, String) {
+    let raw_val = field_val
+        .get("value")
+        .and_then(value_to_string_opt)
+        .unwrap_or_default();
+    let display = field_val
+        .get("specialobj")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.get("name")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.get("tips").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                })
+                .collect::<Vec<_>>()
+                .join("、")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| raw_val.clone());
+    (raw_val, display)
+}
+
+/// 【业务数据】获取 E9 流程实例详情（主表字段值 + 明细表行数据 + 审批流转意见）。
+///
+/// 来源：`流程详情.har`
+/// 1. `POST /api/workflow/reqform/loadForm`（`ismonitor=1&requestid=<id>`）
+/// 2. `POST /api/workflow/reqform/detailData`（按 `detailNum` 逐明细表拉取 `detail_1..=detail_N`）
+/// 3. `POST /api/workflow/reqform/getRequestLogBaseInfo` + `getRequestLogList`（审批流转意见）
+pub fn get_workflow_request_detail(
+    client: &OaClient,
+    request_id: &str,
+    include_details: bool,
+    include_logs: bool,
+    include_raw: bool,
+) -> Result<Value> {
+    let request_id = request_id.trim();
+    if request_id.is_empty() {
+        return Err(E9Error::MissingParam("requestid".to_string()));
+    }
+
+    let load_resp = client.post_json_with_referer(
+        "/api/workflow/reqform/loadForm",
+        &[("ismonitor", "1"), ("requestid", request_id)],
+        QUERY_REFERER,
+    )?;
+
+    if load_resp.get("maindata").is_none() && load_resp.get("params").is_none() {
+        let msg = load_resp
+            .get("msg")
+            .or_else(|| load_resp.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("无法加载流程详情（可能无监控权限或请求 ID 不存在）");
+        return Err(E9Error::query_failed(msg));
+    }
+
+    let params_obj = load_resp.get("params").cloned().unwrap_or(Value::Null);
+    let submit_params = load_resp.get("submitParams").cloned().unwrap_or(Value::Null);
+    let sys_info = load_resp
+        .get("cellInfo")
+        .and_then(|c| c.get("sysFieldInfo"))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let workflow_id = params_obj
+        .get("workflowid")
+        .or_else(|| submit_params.get("workflowid"))
+        .and_then(value_to_string_opt)
+        .unwrap_or_default();
+    let node_id = params_obj
+        .get("nodeid")
+        .or_else(|| submit_params.get("nodeid"))
+        .and_then(value_to_string_opt)
+        .unwrap_or_default();
+    let form_id = params_obj
+        .get("formid")
+        .or_else(|| submit_params.get("formid"))
+        .and_then(value_to_string_opt)
+        .unwrap_or_default();
+    let is_bill = params_obj
+        .get("isbill")
+        .or_else(|| submit_params.get("isbill"))
+        .and_then(value_to_string_opt)
+        .unwrap_or_else(|| "1".to_string());
+    let request_name = params_obj
+        .get("requestname")
+        .or_else(|| params_obj.get("requestnamenew"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let workflow_name = sys_info
+        .get("workflowname")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let detail_num = load_resp
+        .get("detailNum")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
+        .unwrap_or(0) as usize;
+
+    // 1) 主表字段：将 maindata["field<id>"] 与 tableInfo.main.fieldinfomap["<id>"] 关联
+    let main_meta = load_resp
+        .get("tableInfo")
+        .and_then(|t| t.get("main"))
+        .and_then(|m| m.get("fieldinfomap"))
+        .and_then(Value::as_object);
+    let mut main_fields: Vec<Value> = Vec::new();
+    if let Some(maindata) = load_resp.get("maindata").and_then(Value::as_object) {
+        let mut keys: Vec<&String> = maindata.keys().collect();
+        keys.sort();
+        for key in keys {
+            let Some(val_obj) = maindata.get(key) else {
+                continue;
+            };
+            let field_id = key.strip_prefix("field").unwrap_or(key);
+            let meta = main_meta.and_then(|m| m.get(field_id));
+            let fieldname = meta
+                .and_then(|m| m.get("fieldname"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let fieldlabel = meta
+                .and_then(|m| m.get("fieldlabel"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let (value, display_value) = extract_field_display(val_obj);
+            if fieldname.is_empty() && fieldlabel.is_empty() && value.is_empty() {
+                continue;
+            }
+            main_fields.push(json!({
+                "field_id": field_id,
+                "fieldname": fieldname,
+                "fieldlabel": fieldlabel,
+                "value": value,
+                "display_value": display_value,
+            }));
+        }
+    }
+
+    // 2) 明细表数据
+    let mut detail_tables: Vec<Value> = Vec::new();
+    if include_details && detail_num > 0 {
+        let req_params_str = serde_json::to_string(&params_obj).unwrap_or_else(|_| "{}".to_string());
+        let belong_uid = params_obj
+            .get("f_weaver_belongto_userid")
+            .and_then(value_to_string_opt)
+            .unwrap_or_else(|| "1".to_string());
+        let belong_utype = params_obj
+            .get("f_weaver_belongto_usertype")
+            .and_then(value_to_string_opt)
+            .unwrap_or_else(|| "0".to_string());
+
+        for idx in 1..=detail_num.min(20) {
+            let detail_mark = format!("detail_{idx}");
+            let dt_meta = load_resp
+                .get("tableInfo")
+                .and_then(|t| t.get(&detail_mark))
+                .and_then(|d| d.get("fieldinfomap"))
+                .and_then(Value::as_object);
+            let resp = client.post_json_with_referer(
+                "/api/workflow/reqform/detailData",
+                &[
+                    ("ismonitor", "1"),
+                    ("requestid", request_id),
+                    ("detailmark", detail_mark.as_str()),
+                    ("reqParams", req_params_str.as_str()),
+                    ("wfTestStr", ""),
+                    ("f_weaver_belongto_userid", belong_uid.as_str()),
+                    ("f_weaver_belongto_usertype", belong_utype.as_str()),
+                ],
+                QUERY_REFERER,
+            );
+            let mut rows_out: Vec<Value> = Vec::new();
+            if let Ok(dt_json) = resp {
+                if let Some(row_datas) = dt_json
+                    .get(&detail_mark)
+                    .and_then(|d| d.get("rowDatas"))
+                    .and_then(Value::as_object)
+                {
+                    let mut row_keys: Vec<&String> = row_datas.keys().collect();
+                    row_keys.sort();
+                    for rk in row_keys {
+                        let Some(row_obj) = row_datas.get(rk).and_then(Value::as_object) else {
+                            continue;
+                        };
+                        let mut cells: Vec<Value> = Vec::new();
+                        let mut fkeys: Vec<&String> = row_obj.keys().collect();
+                        fkeys.sort();
+                        for fk in fkeys {
+                            if fk == "keyid" {
+                                continue;
+                            }
+                            let Some(fv) = row_obj.get(fk) else {
+                                continue;
+                            };
+                            let fid = fk.strip_prefix("field").unwrap_or(fk);
+                            let meta = dt_meta.and_then(|m| m.get(fid));
+                            let fieldname = meta
+                                .and_then(|m| m.get("fieldname"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let fieldlabel = meta
+                                .and_then(|m| m.get("fieldlabel"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let (value, display_value) = extract_field_display(fv);
+                            cells.push(json!({
+                                "field_id": fid,
+                                "fieldname": fieldname,
+                                "fieldlabel": fieldlabel,
+                                "value": value,
+                                "display_value": display_value,
+                            }));
+                        }
+                        rows_out.push(json!({
+                            "row_key": rk,
+                            "keyid": row_obj.get("keyid").cloned().unwrap_or(Value::Null),
+                            "fields": cells,
+                        }));
+                    }
+                }
+            }
+            detail_tables.push(json!({
+                "detail_mark": detail_mark,
+                "row_count": rows_out.len(),
+                "rows": rows_out,
+            }));
+        }
+    }
+
+    // 3) 流转意见/审批日志
+    let mut logs_out: Vec<Value> = Vec::new();
+    let mut logs_total: Option<u64> = None;
+    if include_logs {
+        let sig_attr = params_obj
+            .get("signatureAttributesStr")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let sig_key = params_obj
+            .get("signatureSecretKey")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let auth_str = params_obj
+            .get("authStr")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let auth_sig = params_obj
+            .get("authSignatureStr")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let belong_uid = params_obj
+            .get("f_weaver_belongto_userid")
+            .and_then(value_to_string_opt)
+            .unwrap_or_else(|| "1".to_string());
+        let belong_utype = params_obj
+            .get("f_weaver_belongto_usertype")
+            .and_then(value_to_string_opt)
+            .unwrap_or_else(|| "0".to_string());
+        let req_type = params_obj
+            .get("requestType")
+            .and_then(value_to_string_opt)
+            .unwrap_or_else(|| "0".to_string());
+
+        let base_info = client
+            .post_json_with_referer(
+                "/api/workflow/reqform/getRequestLogBaseInfo",
+                &[
+                    ("requestid", request_id),
+                    ("requestType", req_type.as_str()),
+                    ("workflowid", workflow_id.as_str()),
+                    ("nodeid", node_id.as_str()),
+                    ("signatureAttributesStr", sig_attr),
+                    ("signatureSecretKey", sig_key),
+                    ("f_weaver_belongto_userid", belong_uid.as_str()),
+                    ("f_weaver_belongto_usertype", belong_utype.as_str()),
+                    ("authStr", auth_str),
+                    ("authSignatureStr", auth_sig),
+                    ("isprint", "0"),
+                    ("wfTestStr", ""),
+                    ("isurger", "false"),
+                    ("submit", "0"),
+                    ("pgnumber", "1"),
+                    ("maxrequestlogid", "0"),
+                    ("fromCommunication", ""),
+                ],
+                QUERY_REFERER,
+            )
+            .ok();
+
+        let view_log_ids = base_info
+            .as_ref()
+            .and_then(|v| v.get("viewLogIds"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let creator_node_id = base_info
+            .as_ref()
+            .and_then(|v| v.get("creatorNodeId"))
+            .and_then(value_to_string_opt)
+            .unwrap_or_default();
+
+        if let Ok(log_resp) = client.post_json_with_referer(
+            "/api/workflow/reqform/getRequestLogList",
+            &[
+                ("isFromWfForm", "1"),
+                ("requestid", request_id),
+                ("requestType", req_type.as_str()),
+                ("workflowid", workflow_id.as_str()),
+                ("nodeid", node_id.as_str()),
+                ("signatureAttributesStr", sig_attr),
+                ("signatureSecretKey", sig_key),
+                ("f_weaver_belongto_userid", belong_uid.as_str()),
+                ("f_weaver_belongto_usertype", belong_utype.as_str()),
+                ("authStr", auth_str),
+                ("authSignatureStr", auth_sig),
+                ("isprint", "0"),
+                ("wfTestStr", ""),
+                ("isurger", "false"),
+                ("submit", "0"),
+                ("pgnumber", "1"),
+                ("maxrequestlogid", ""),
+                ("fromCommunication", ""),
+                ("viewLogIds", view_log_ids),
+                ("creatorNodeId", creator_node_id.as_str()),
+                ("isHideInput", "0"),
+                ("orderbytype", "1"),
+                ("loadmethod", "scroll"),
+            ],
+            QUERY_REFERER,
+        ) {
+            logs_total = log_resp.get("totalCount").and_then(Value::as_u64);
+            if let Some(arr) = log_resp.get("loglist").and_then(Value::as_array) {
+                for item in arr {
+                    logs_out.push(json!({
+                        "node_name": item.get("log_nodename").and_then(Value::as_str).unwrap_or(""),
+                        "operator": item.get("displayname").and_then(Value::as_str).unwrap_or(""),
+                        "operator_id": item.get("displayid").and_then(value_to_string_opt).unwrap_or_default(),
+                        "dept": item.get("displaydepname").and_then(Value::as_str).unwrap_or(""),
+                        "operate_type": item.get("log_logtype").and_then(Value::as_str).unwrap_or(""),
+                        "operate_time": format!(
+                            "{} {}",
+                            item.get("log_operatedate").and_then(Value::as_str).unwrap_or(""),
+                            item.get("log_operatetime").and_then(Value::as_str).unwrap_or("")
+                        ).trim(),
+                        "remark": item.get("log_remarkHtml").or_else(|| item.get("log_remark")).and_then(Value::as_str).unwrap_or(""),
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut out = json!({
+        "request_id": request_id,
+        "request_name": request_name,
+        "workflow_id": workflow_id,
+        "workflow_name": workflow_name,
+        "node_id": node_id,
+        "form_id": form_id,
+        "is_bill": is_bill,
+        "detail_table_count": detail_num,
+        "main_fields_count": main_fields.len(),
+        "main_fields": main_fields,
+        "detail_tables": detail_tables,
+        "logs_total": logs_total.unwrap_or(logs_out.len() as u64),
+        "logs": logs_out,
+    });
+    if include_raw {
+        out["raw_maindata"] = load_resp.get("maindata").cloned().unwrap_or(Value::Null);
+    }
+    Ok(mask_value(&out))
+}
+
+/// 【业务数据】获取 E9 建模卡片记录详情（主表字段值 + 明细表行数据）。
+///
+/// 来源：`查询数据列表详情.har`
+/// - 若未传 `mode_id` 或 `form_id` 但提供了 `custom_id`，自动调用 `/api/cube/search/init` 解析；
+/// - 调用 `GET /api/cube/new/card/getModeBase` + `GET /api/cube/new/card/mainFields`；
+/// - 若 `include_details=true`，再调用 `layoutBase` 获取 `layoutid`，然后调用 `initDetail` 拉取明细表。
+pub fn get_cube_record_detail(
+    client: &OaClient,
+    mode_id: Option<&str>,
+    form_id: Option<&str>,
+    bill_id: &str,
+    custom_id: Option<&str>,
+    include_details: bool,
+    include_raw: bool,
+) -> Result<Value> {
+    let bill_id = bill_id.trim();
+    if bill_id.is_empty() {
+        return Err(E9Error::MissingParam("billid".to_string()));
+    }
+    let custom_id = custom_id.map(str::trim).unwrap_or("");
+    let mut resolved_mode = mode_id.map(str::trim).unwrap_or("").to_string();
+    let mut resolved_form = form_id.map(str::trim).unwrap_or("").to_string();
+
+    if (resolved_mode.is_empty() || resolved_form.is_empty()) && !custom_id.is_empty() {
+        let init_path = format!(
+            "/api/cube/search/init?customid={}&guid=search&__random__={}",
+            url_encode(custom_id),
+            random_ts()
+        );
+        if let Ok(init_resp) = client.get_json_with_referer(&init_path, QUERY_REFERER) {
+            if resolved_mode.is_empty() {
+                if let Some(m) = init_resp.get("modeId").and_then(value_to_string_opt) {
+                    resolved_mode = m;
+                }
+            }
+            if resolved_form.is_empty() {
+                if let Some(f) = init_resp.get("formId").and_then(value_to_string_opt) {
+                    resolved_form = f;
+                }
+            }
+        }
+    }
+
+    if resolved_mode.is_empty() {
+        return Err(E9Error::MissingParam(
+            "mode_id（或提供 custom_id 以自动解析）".to_string(),
+        ));
+    }
+
+    let common_query = format!(
+        "type=0&modeId={}&formId={}&billid={}&opentype=0&customid={}&viewfrom=fromsearchlist&guid=card",
+        url_encode(&resolved_mode),
+        url_encode(&resolved_form),
+        url_encode(bill_id),
+        url_encode(custom_id),
+    );
+
+    let mode_base = client
+        .get_json_with_referer(
+            &format!("/api/cube/new/card/getModeBase?{common_query}&__random__={}", random_ts()),
+            QUERY_REFERER,
+        )
+        .ok();
+    if resolved_form.is_empty() {
+        if let Some(f) = mode_base
+            .as_ref()
+            .and_then(|v| v.get("formId"))
+            .and_then(value_to_string_opt)
+        {
+            resolved_form = f;
+        }
+    }
+
+    let common_query = format!(
+        "type=0&modeId={}&formId={}&billid={}&opentype=0&customid={}&viewfrom=fromsearchlist&guid=card",
+        url_encode(&resolved_mode),
+        url_encode(&resolved_form),
+        url_encode(bill_id),
+        url_encode(custom_id),
+    );
+
+    let main_resp = client.get_json_with_referer(
+        &format!("/api/cube/new/card/mainFields?{common_query}&__random__={}", random_ts()),
+        QUERY_REFERER,
+    )?;
+
+    let mut main_fields: Vec<Value> = Vec::new();
+    if let Some(fields_map) = main_resp.get("fields").and_then(Value::as_object) {
+        let mut keys: Vec<&String> = fields_map.keys().collect();
+        keys.sort();
+        for k in keys {
+            let Some(fv) = fields_map.get(k) else {
+                continue;
+            };
+            let (value, display_value) = extract_field_display(fv);
+            main_fields.push(json!({
+                "field_id": fv.get("fieldid").and_then(value_to_string_opt).unwrap_or_else(|| k.strip_prefix("field").unwrap_or(k).to_string()),
+                "fieldname": fv.get("fieldname").and_then(Value::as_str).unwrap_or(""),
+                "fieldlabel": fv.get("fieldlabel").and_then(Value::as_str).unwrap_or(""),
+                "fielddbtype": fv.get("fielddbtype").and_then(Value::as_str).unwrap_or(""),
+                "value": value,
+                "display_value": display_value,
+            }));
+        }
+    }
+
+    let mut layout_id = String::new();
+    let mut detail_table: Value = json!({});
+    if include_details {
+        if let Ok(layout_resp) = client.get_json_with_referer(
+            &format!(
+                "/api/cube/new/card/layoutBase?{common_query}&modedatastatus=0&__random__={}",
+                random_ts()
+            ),
+            QUERY_REFERER,
+        ) {
+            if let Some(lid) = layout_resp.get("layoutid").and_then(value_to_string_opt) {
+                layout_id = lid;
+                if let Ok(dt_resp) = client.get_json_with_referer(
+                    &format!(
+                        "/api/cube/new/card/initDetail?{common_query}&layoutid={}&modedatastatus=&__random__={}",
+                        url_encode(&layout_id),
+                        random_ts()
+                    ),
+                    QUERY_REFERER,
+                ) {
+                    if let Some(dt) = dt_resp.get("detailTable") {
+                        detail_table = dt.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    let mode_name = mode_base
+        .as_ref()
+        .and_then(|v| v.get("modeName"))
+        .and_then(Value::as_str)
+        .or_else(|| main_resp.get("windowTitle").and_then(Value::as_str))
+        .unwrap_or("");
+
+    let mut out = json!({
+        "mode_id": resolved_mode,
+        "form_id": resolved_form,
+        "bill_id": bill_id,
+        "custom_id": custom_id,
+        "layout_id": layout_id,
+        "mode_name": mode_name,
+        "main_fields_count": main_fields.len(),
+        "main_fields": main_fields,
+        "detail_table": detail_table,
+    });
+    if include_raw {
+        out["raw_main_fields"] = main_resp;
+    }
+    Ok(mask_value(&out))
+}

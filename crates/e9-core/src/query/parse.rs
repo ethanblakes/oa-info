@@ -579,9 +579,15 @@ fn take_entity(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<&
 }
 
 /// 在单个容器对象中按固定顺序查找首个非空条件元数据数组
-/// （`conditioninfo` | `formField` | `condition` | `conditions`）。
+/// （`conditioninfo` | `conditionInfo` | `formField` | `condition` | `conditions`）。
 fn find_condition_array(container: &Value) -> Option<&Vec<Value>> {
-    const KEYS: [&str; 4] = ["conditioninfo", "formField", "condition", "conditions"];
+    const KEYS: [&str; 5] = [
+        "conditioninfo",
+        "conditionInfo",
+        "formField",
+        "condition",
+        "conditions",
+    ];
     KEYS.iter().find_map(|key| {
         container
             .get(*key)

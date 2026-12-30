@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{E9Error, Result};
+use crate::query::BusinessDataScope;
 
 /// 当前配置格式版本。
 pub const CONFIG_VERSION: u32 = 1;
@@ -71,6 +72,53 @@ pub struct CaptchaAiConfig {
     pub model: String,
 }
 
+/// 业务数据 AI 访问免询问权限配置（默认全部关闭）。
+///
+/// 关闭状态下，AI 通过 MCP 调用对应业务数据接口时，桌面端会逐次弹窗请求用户许可；
+/// 仅当用户经过 5 秒倒计时与免责声明确认后手动开启某项，AI 才可免询问访问该分类数据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BusinessDataPermissions {
+    /// 人员信息查询（sys.hrm.*）。
+    #[serde(default)]
+    pub hrm: bool,
+    /// 流程监控与流程实例详情数据（wf.monitor.* + 流程表单详情/审批意见）。
+    #[serde(default)]
+    pub workflow_data: bool,
+    /// 建模查询列表与详情卡片数据（cube.search.* + 建模记录详情）。
+    #[serde(default)]
+    pub cube_data: bool,
+}
+
+impl BusinessDataPermissions {
+    /// 判断指定业务数据分类是否已开启免询问访问。
+    pub fn is_enabled(&self, scope: BusinessDataScope) -> bool {
+        match scope {
+            BusinessDataScope::Hrm => self.hrm,
+            BusinessDataScope::WorkflowData => self.workflow_data,
+            BusinessDataScope::CubeData => self.cube_data,
+        }
+    }
+
+    /// 设置指定业务数据分类的免询问开关。
+    pub fn set(&mut self, scope: BusinessDataScope, enabled: bool) {
+        match scope {
+            BusinessDataScope::Hrm => self.hrm = enabled,
+            BusinessDataScope::WorkflowData => self.workflow_data = enabled,
+            BusinessDataScope::CubeData => self.cube_data = enabled,
+        }
+    }
+
+    /// 已开启免询问访问的分类数量。
+    pub fn enabled_count(&self) -> usize {
+        usize::from(self.hrm) + usize::from(self.workflow_data) + usize::from(self.cube_data)
+    }
+
+    /// 是否至少开启了一项业务数据免询问访问。
+    pub fn any_enabled(&self) -> bool {
+        self.enabled_count() > 0
+    }
+}
+
 /// 应用配置（仅非敏感数据）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -101,6 +149,9 @@ pub struct AppConfig {
     /// 是否允许 MCP 执行写入操作（新增/挂载/启停 Action、修改流程表单 JS；默认开启，可在界面随时切换为只读）。
     #[serde(default = "default_mcp_write_enabled")]
     pub mcp_write_enabled: bool,
+    /// 业务数据 AI 免询问访问权限（默认全部关闭，需用户经 5 秒倒计时与免责声明确认后开启）。
+    #[serde(default)]
+    pub business_data: BusinessDataPermissions,
 }
 
 fn default_mcp_write_enabled() -> bool {
@@ -119,6 +170,7 @@ impl Default for AppConfig {
             update_url: String::new(),
             captcha_ai: CaptchaAiConfig::default(),
             mcp_write_enabled: default_mcp_write_enabled(),
+            business_data: BusinessDataPermissions::default(),
         }
     }
 }

@@ -9,14 +9,10 @@ use gpui_kit::{div, px, rgb, rgba, Context, Div, SharedString};
 
 use crate::app_state::RootView;
 
-const SURFACE_WHITE: u32 = 0xffffff;
-const BORDER_SUBTLE: u32 = 0xe5e7eb;
-const TEXT_PRIMARY: u32 = 0x18181b;
-const TEXT_MUTED: u32 = 0x71717a;
-const SUB_SURFACE: u32 = 0xf4f4f5;
-const EMERALD_DARK: u32 = 0x047857;
-const EMERALD_SOFT: u32 = 0xecfdf5;
-const EMERALD_BORDER: u32 = 0xa7f3d0;
+use crate::ui::theme::{
+    BORDER_SUBTLE, SAGE_BORDER as EMERALD_BORDER, SAGE_DARK as EMERALD_DARK,
+    SAGE_SOFT as EMERALD_SOFT, SUB_SURFACE, SURFACE_WHITE, TEXT_MUTED, TEXT_PRIMARY,
+};
 
 /// 渲染检查更新/下载更新遮罩弹窗（None 时不渲染）。
 pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Option<Div> {

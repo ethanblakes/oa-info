@@ -55,8 +55,8 @@ fn hint_keys(item: &QueryItem) -> Vec<&'static str> {
 
 #[test]
 fn catalog_counts_match_design_155_and_breakdown() {
-    assert_eq!(count(), 161);
-    assert_eq!(all_items().len(), 161);
+    assert_eq!(count(), 166);
+    assert_eq!(all_items().len(), 166);
 
     let per_category: Vec<(Category, usize)> = Category::ALL
         .iter()
@@ -66,11 +66,44 @@ fn catalog_counts_match_design_155_and_breakdown() {
         per_category,
         vec![
             (Category::System, 26),
-            (Category::Workflow, 44),
-            (Category::Cube, 60),
+            (Category::Workflow, 46),
+            (Category::Cube, 63),
             (Category::Integration, 31),
         ]
     );
+}
+
+#[test]
+fn business_data_scope_classification_covers_hrm_workflow_monitor_and_cube_search() {
+    use e9_core::query::{business_data_scope_for_query, BusinessDataScope};
+
+    assert_eq!(
+        business_data_scope_for_query("sys.hrm.list"),
+        Some(BusinessDataScope::Hrm)
+    );
+    assert_eq!(
+        business_data_scope_for_query("sys.hrm.card"),
+        Some(BusinessDataScope::Hrm)
+    );
+    assert_eq!(
+        business_data_scope_for_query("wf.monitor.list"),
+        Some(BusinessDataScope::WorkflowData)
+    );
+    assert_eq!(
+        business_data_scope_for_query("wf.monitor.cond"),
+        Some(BusinessDataScope::WorkflowData)
+    );
+    assert_eq!(
+        business_data_scope_for_query("cube.search.list"),
+        Some(BusinessDataScope::CubeData)
+    );
+    assert_eq!(
+        business_data_scope_for_query("cube.search.init"),
+        Some(BusinessDataScope::CubeData)
+    );
+    assert_eq!(business_data_scope_for_query("wf.path.list"), None);
+    assert_eq!(business_data_scope_for_query("cube.mode.list"), None);
+    assert_eq!(business_data_scope_for_query("sys.role.list"), None);
 }
 
 #[test]
@@ -119,7 +152,7 @@ fn ids_are_unique_lowercase_dotted_and_prefixed_by_category() {
             prefix
         );
     }
-    assert_eq!(ids.len(), 161);
+    assert_eq!(ids.len(), 166);
 }
 
 #[test]
@@ -304,7 +337,7 @@ fn drills_reference_existing_targets_and_params() {
             }
         }
     }
-    assert_eq!(drill_total, 83, "钻取声明总数应与设计一致（83）");
+    assert_eq!(drill_total, 84, "钻取声明总数应与设计一致（84）");
 }
 
 #[test]
@@ -330,7 +363,7 @@ fn condition_items_exist_and_use_conditions_pipeline() {
             item.id
         );
     }
-    assert_eq!(declared, 20, "condition_item 声明数应与设计一致（20）");
+    assert_eq!(declared, 22, "condition_item 声明数应与设计一致（22）");
 }
 
 #[test]
@@ -519,7 +552,7 @@ fn weatable_entry_keys_and_columns_hints_match_design() {
         .iter()
         .filter(|item| matches!(item.pipeline, Pipeline::WeaTable(_)))
         .collect();
-    assert_eq!(wea.len(), 33, "WeaTable 条目数应与设计一致（33）");
+    assert_eq!(wea.len(), 35, "WeaTable 条目数应与设计一致（35）");
 
     let mut top_sessionkey = 0usize;
     let mut top_data_key = 0usize;
@@ -534,9 +567,9 @@ fn weatable_entry_keys_and_columns_hints_match_design() {
             None => unreachable!("已过滤为 WeaTable"),
         }
     }
-    assert_eq!(top_sessionkey, 24);
+    assert_eq!(top_sessionkey, 25);
     assert_eq!(top_data_key, 1);
-    assert_eq!(typed_datas, 5);
+    assert_eq!(typed_datas, 6);
     assert_eq!(nested_sessionkey, 3);
 
     assert_eq!(
