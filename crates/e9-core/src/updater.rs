@@ -228,26 +228,145 @@ pub fn parse_update_response(
     Err(E9Error::UnexpectedResponse)
 }
 
+/// 更新包下载实时进度。
+#[derive(Debug, Clone)]
+pub struct DownloadProgress {
+    pub stage: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
+
 /// 下载更新包、校验 SHA-256、解压新二进制并触发自替换重启（调用成功后进程应立即退出）。
 pub fn download_and_apply_update(info: &UpdateInfo) -> Result<()> {
+    download_and_apply_update_with_progress(info, |_| {})
+}
+
+/// 带流式进度回调的下载并应用更新。
+pub fn download_and_apply_update_with_progress(
+    info: &UpdateInfo,
+    mut on_progress: impl FnMut(DownloadProgress),
+) -> Result<()> {
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(300))
         .user_agent(format!("oa-info/{CURRENT_VERSION}"))
         .build()
-        .map_err(|_| E9Error::Network)?;
+        .map_err(|e| E9Error::Config(format!("初始化下载客户端失败：{e}")))?;
 
-    let resp = client.get(&info.download_url).send().map_err(|e| {
-        if e.is_timeout() {
-            E9Error::Timeout
-        } else {
-            E9Error::Network
+    on_progress(DownloadProgress {
+        stage: format!("正在连接下载 v{} 更新包…", info.latest_version),
+        downloaded: 0,
+        total: None,
+    });
+
+    // 支持断流自动重试与 HTTP Range 断点续传（最多 3 次，应对 GitHub CDN 偶发连接重置）
+    const MAX_ATTEMPTS: usize = 3;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut total: Option<u64> = None;
+    let mut last_err: Option<String> = None;
+
+    for attempt in 1..=MAX_ATTEMPTS {
+        let downloaded_so_far = bytes.len() as u64;
+        if attempt > 1 {
+            on_progress(DownloadProgress {
+                stage: format!(
+                    "连接中断，正在第 {attempt}/{MAX_ATTEMPTS} 次续传 v{}…",
+                    info.latest_version
+                ),
+                downloaded: downloaded_so_far,
+                total,
+            });
+            std::thread::sleep(Duration::from_millis(800));
         }
-    })?;
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(E9Error::HttpStatus(status));
+
+        let mut req = client.get(&info.download_url);
+        if downloaded_so_far > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={downloaded_so_far}-"));
+        }
+
+        let mut resp = match req.send() {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(if e.is_timeout() {
+                    "连接更新服务器超时".to_string()
+                } else {
+                    format!("无法连接更新服务器（{e}）")
+                });
+                continue;
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if status == 206 {
+            // 服务端支持断点续传
+            if total.is_none() {
+                total = resp
+                    .content_length()
+                    .map(|rem| downloaded_so_far + rem);
+            }
+        } else if (200..300).contains(&status) {
+            // 服务端未走 206，则从头接收
+            bytes.clear();
+            total = resp.content_length();
+            if let Some(len) = total.filter(|&l| l <= 256 * 1024 * 1024) {
+                bytes.reserve(len as usize);
+            }
+        } else {
+            return Err(E9Error::Config(format!(
+                "更新服务器返回异常状态码 HTTP {status}，请稍后重试。"
+            )));
+        }
+
+        let mut buf = [0u8; 64 * 1024];
+        let mut stream_err: Option<String> = None;
+        loop {
+            match resp.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    on_progress(DownloadProgress {
+                        stage: format!("正在下载 v{} 更新包…", info.latest_version),
+                        downloaded: bytes.len() as u64,
+                        total,
+                    });
+                }
+                Err(e) => {
+                    stream_err = Some(format!("下载流中断（{e}）"));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err_msg) = stream_err {
+            last_err = Some(err_msg);
+            continue;
+        }
+        if let Some(expected_total) = total {
+            if (bytes.len() as u64) < expected_total {
+                last_err = Some(format!(
+                    "下载不完整（已收 {} / {} 字节）",
+                    bytes.len(),
+                    expected_total
+                ));
+                continue;
+            }
+        }
+        last_err = None;
+        break;
     }
-    let bytes = resp.bytes().map_err(|_| E9Error::Network)?;
+
+    if let Some(err_msg) = last_err {
+        return Err(E9Error::Config(format!(
+            "{err_msg}。请确认当前网络或系统代理可访问 GitHub Releases（objects.githubusercontent.com）后重试。"
+        )));
+    }
+
+    let downloaded = bytes.len() as u64;
+    on_progress(DownloadProgress {
+        stage: "下载完成，正在校验 SHA-256 并解压替换…".to_string(),
+        downloaded,
+        total: total.or(Some(downloaded)),
+    });
 
     // 若清单提供了 SHA-256，严格校验完整性
     if let Some(expected_hex) = info.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

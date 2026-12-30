@@ -256,6 +256,9 @@ pub struct UpdateDialogState {
     pub checking: bool,
     pub downloading: bool,
     pub status: Option<SharedString>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub started_at: Option<std::time::Instant>,
     pub error: Option<SharedString>,
 }
 
@@ -1894,6 +1897,9 @@ impl RootView {
             checking: false,
             downloading: false,
             status: None,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            started_at: None,
             error: None,
         });
         cx.notify();
@@ -1972,9 +1978,12 @@ impl RootView {
             }
             state.downloading = true;
             state.error = None;
+            state.downloaded_bytes = 0;
+            state.total_bytes = None;
+            state.started_at = Some(std::time::Instant::now());
             state.status = Some(
                 format!(
-                    "正在下载 v{} 更新包并校验 SHA-256，完成后将自动重启…",
+                    "正在连接下载 v{} 更新包…",
                     info.latest_version
                 )
                 .into(),
@@ -1982,11 +1991,52 @@ impl RootView {
         }
         cx.notify();
 
+        let shared_prog: Arc<Mutex<Option<updater::DownloadProgress>>> =
+            Arc::new(Mutex::new(None));
+        let prog_writer = Arc::clone(&shared_prog);
+        let prog_reader = Arc::clone(&shared_prog);
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_reader = Arc::clone(&done_flag);
+
+        cx.spawn(async move |this, cx| {
+            while !done_reader.load(Ordering::Relaxed) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let latest = prog_reader.lock().ok().and_then(|mut g| g.take());
+                let ok = this
+                    .update(cx, |view, cx| {
+                        if let Some(s) = view.update_dialog.as_mut() {
+                            if s.downloading {
+                                if let Some(p) = latest {
+                                    s.status = Some(p.stage.into());
+                                    s.downloaded_bytes = p.downloaded;
+                                    s.total_bytes = p.total;
+                                }
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { updater::download_and_apply_update(&info) })
+                .spawn(async move {
+                    updater::download_and_apply_update_with_progress(&info, |p| {
+                        if let Ok(mut g) = prog_writer.lock() {
+                            *g = Some(p);
+                        }
+                    })
+                })
                 .await;
+            done_flag.store(true, Ordering::Relaxed);
             let _ = this.update(cx, |view, cx| {
                 match res {
                     Ok(()) => {
@@ -1997,6 +2047,9 @@ impl RootView {
                         if let Some(state) = view.update_dialog.as_mut() {
                             state.downloading = false;
                             state.status = None;
+                            state.downloaded_bytes = 0;
+                            state.total_bytes = None;
+                            state.started_at = None;
                             state.error = Some(format!("下载或应用更新失败：{e}").into());
                         }
                         cx.notify();

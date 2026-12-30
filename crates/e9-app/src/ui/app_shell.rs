@@ -17,7 +17,7 @@ use crate::ui::theme::{
 /// 渲染 Orca 风格极简顶部导航栏。
 pub fn render_header(root: &RootView, cx: &mut Context<RootView>) -> Div {
     let connected_count = root.connected_env_count();
-    let total_envs = root.config.environments.len();
+    let total_envs = root.config.environments.len() + root.offline_snapshots.len();
     let customer_count = root.config.customers.len();
     let bd_count = root.config.business_data.enabled_count();
     let bd_any = bd_count > 0;
@@ -155,7 +155,7 @@ pub fn render_header(root: &RootView, cx: &mut Context<RootView>) -> Div {
 /// 渲染 Orca 风格底部细长状态栏（28px）：低饱和度承载 MCP、保活、权限与版本信息。
 pub fn render_footer(root: &RootView, cx: &mut Context<RootView>) -> Div {
     let connected_count = root.connected_env_count();
-    let total_envs = root.config.environments.len();
+    let total_envs = root.config.environments.len() + root.offline_snapshots.len();
     let mcp_running = root.mcp_info.running;
     let copied = root.mcp_toast.is_some();
     let keepalive_enabled = root.config.keepalive.enabled;
