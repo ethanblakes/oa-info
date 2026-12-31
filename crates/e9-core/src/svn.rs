@@ -7,8 +7,9 @@
 //! - 严格只读：仅封装 `svn list` / `svn cat` / `svn log` / `svn diff`，绝不执行任何写操作。
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -68,11 +69,18 @@ impl std::error::Error for SvnError {}
 
 pub type SvnResult<T> = std::result::Result<T, SvnError>;
 
-/// 探测本机可用的 `svn` 可执行文件路径。
+static SVN_BIN_CACHE: OnceLock<PathBuf> = OnceLock::new();
+
+/// 探测本机可用的 `svn` 可执行文件路径（成功结果进程级缓存，避免每次调用额外派生探测进程）。
 pub fn find_svn_binary() -> SvnResult<PathBuf> {
+    if let Some(cached) = SVN_BIN_CACHE.get() {
+        return Ok(cached.clone());
+    }
     // 1) 尝试直接从 PATH 查找
     if command_exists("svn") {
-        return Ok(PathBuf::from("svn"));
+        let pb = PathBuf::from("svn");
+        let _ = SVN_BIN_CACHE.set(pb.clone());
+        return Ok(pb);
     }
     // 2) Windows 常见 TortoiseSVN / VisualSVN / SlikSvn 安装路径
     #[cfg(windows)]
@@ -86,6 +94,7 @@ pub fn find_svn_binary() -> SvnResult<PathBuf> {
         for p in candidates {
             let pb = PathBuf::from(p);
             if pb.exists() {
+                let _ = SVN_BIN_CACHE.set(pb.clone());
                 return Ok(pb);
             }
         }
@@ -146,22 +155,22 @@ pub fn is_svn_auth_error(stderr: &str) -> bool {
 }
 
 /// 执行只读 SVN 子命令（自动注入 `--non-interactive` 与自签名证书信任参数）。
+///
+/// 优先使用 `--password-from-stdin` 传递密码，避免明文密码暴露在进程命令行参数中；
+/// 若遇到极老旧 SVN 客户端不支持该选项，自动回退一次。
 fn run_svn(args: &[&str], creds: Option<&SvnCreds>) -> SvnResult<Vec<u8>> {
     let bin = find_svn_binary()?;
-    let mut cmd = Command::new(bin);
-    apply_no_window(&mut cmd);
-    cmd.arg("--non-interactive");
-    cmd.arg("--trust-server-cert-failures=unknown-ca,cn-mismatch,expired,not-yet-valid,other");
-    if let Some(c) = creds {
-        cmd.arg("--username").arg(&c.username);
-        cmd.arg("--password").arg(&c.password);
-        cmd.arg("--no-auth-cache");
-    }
-    cmd.args(args);
-
-    let output = cmd
-        .output()
-        .map_err(|e| SvnError::Failed(format!("启动 svn 命令失败：{e}")))?;
+    let output = run_svn_once(&bin, args, creds, true)?;
+    let output = if !output.status.success() && creds.is_some() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.to_ascii_lowercase().contains("password-from-stdin") {
+            run_svn_once(&bin, args, creds, false)?
+        } else {
+            output
+        }
+    } else {
+        output
+    };
 
     if output.status.success() {
         return Ok(output.stdout);
@@ -180,6 +189,49 @@ fn run_svn(args: &[&str], creds: Option<&SvnCreds>) -> SvnResult<Vec<u8>> {
     } else {
         stderr
     }))
+}
+
+fn run_svn_once(
+    bin: &PathBuf,
+    args: &[&str],
+    creds: Option<&SvnCreds>,
+    password_via_stdin: bool,
+) -> SvnResult<std::process::Output> {
+    let mut cmd = Command::new(bin);
+    apply_no_window(&mut cmd);
+    cmd.arg("--non-interactive");
+    cmd.arg("--trust-server-cert-failures=unknown-ca,cn-mismatch,expired,not-yet-valid,other");
+    if let Some(c) = creds {
+        cmd.arg("--username").arg(&c.username);
+        if password_via_stdin {
+            cmd.arg("--password-from-stdin");
+        } else {
+            cmd.arg("--password").arg(&c.password);
+        }
+        cmd.arg("--no-auth-cache");
+    }
+    cmd.args(args);
+
+    if password_via_stdin {
+        if let Some(c) = creds {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| SvnError::Failed(format!("启动 svn 命令失败：{e}")))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(c.password.as_bytes());
+                let _ = stdin.write_all(b"\n");
+            }
+            return child
+                .wait_with_output()
+                .map_err(|e| SvnError::Failed(format!("等待 svn 命令失败：{e}")));
+        }
+    }
+
+    cmd.output()
+        .map_err(|e| SvnError::Failed(format!("启动 svn 命令失败：{e}")))
 }
 
 /// 列出 SVN 指定目录的内容（支持单层或递归）。

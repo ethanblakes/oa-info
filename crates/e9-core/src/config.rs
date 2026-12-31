@@ -350,3 +350,82 @@ pub fn validate_base_url(s: &str) -> Result<url::Url> {
     }
     Ok(url)
 }
+
+/// 本地缓存根目录：`{cache_dir}/oa-info/`（含 `git-cache` 与 `log-cache`）。
+pub fn cache_root_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("oa-info")
+}
+
+/// 递归统计目录占用字节数（忽略不可读条目）。
+fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// 统计本地缓存目录（Git 裸仓缓存 + E9 日志缓存）总占用字节数。
+pub fn compute_cache_usage_bytes() -> u64 {
+    let root = cache_root_dir();
+    dir_size_bytes(&root.join("git-cache"))
+        .saturating_add(dir_size_bytes(&root.join("log-cache")))
+}
+
+/// 清理本地缓存目录（`git-cache` 与 `log-cache`），返回释放的字节数。
+pub fn clear_local_cache() -> Result<u64> {
+    let before = compute_cache_usage_bytes();
+    let root = cache_root_dir();
+    for sub in ["git-cache", "log-cache"] {
+        let dir = root.join(sub);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)
+                .map_err(|e| E9Error::Config(format!("清理缓存目录 {sub} 失败：{e}")))?;
+        }
+    }
+    let after = compute_cache_usage_bytes();
+    Ok(before.saturating_sub(after))
+}
+
+/// 格式化字节数为人类可读字符串（B / KB / MB / GB）。
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_bytes;
+
+    #[test]
+    fn format_bytes_covers_units() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+    }
+}

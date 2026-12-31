@@ -24,14 +24,17 @@ use crate::error::{E9Error, Result};
 /// 当前应用版本号（来自 Cargo.toml）。
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// 默认官方 GitHub Releases 更新清单地址（固定指向 `ethanblakes/oa-info`）。
+/// 默认国内免代理加速更新清单地址（Cloudflare Worker 自定义域，自动回退官方 GitHub 源）。
+pub const CF_UPDATE_URL: &str = "https://oa-update.ppzhuya.com/latest.json";
+
+/// 默认官方 GitHub Releases 更新清单地址（固定指向 `ethanblakes/oa-info`；作兜底源）。
 pub const BUILTIN_UPDATE_URL: &str =
     "https://github.com/ethanblakes/oa-info/releases/latest/download/latest.json";
 
-/// 构建期覆盖更新源（若未设置 `OA_INFO_UPDATE_URL` 则使用 [`BUILTIN_UPDATE_URL`]）。
+/// 构建期覆盖更新源（未设置 `OA_INFO_UPDATE_URL` 时默认优先走 [`CF_UPDATE_URL`]，失败自动回退 [`BUILTIN_UPDATE_URL`]）。
 pub const DEFAULT_UPDATE_URL: &str = match option_env!("OA_INFO_UPDATE_URL") {
     Some(url) if !url.is_empty() => url,
-    _ => BUILTIN_UPDATE_URL,
+    _ => CF_UPDATE_URL,
 };
 
 /// 当前编译目标的平台标识键（与 GitHub Actions 产物名一一对应）。
@@ -123,33 +126,70 @@ fn parse_semver(raw: &str) -> (u64, u64, u64) {
     (major, minor, patch)
 }
 
-/// 检查更新（同步 HTTP 请求，应在后台线程调用）。
-pub fn check_for_update(update_url: &str) -> Result<UpdateInfo> {
-    let url = update_url.trim();
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err(E9Error::Config("更新源地址必须以 http:// 或 https:// 开头。".to_string()));
+/// 解析有效更新源列表（支持逗号/分号分隔的多源自动故障转移，末尾自动附带官方 GitHub 兜底源）。
+pub fn resolve_update_urls(configured: &str) -> Vec<String> {
+    let raw = if configured.trim().is_empty() {
+        DEFAULT_UPDATE_URL
+    } else {
+        configured
+    };
+    let mut urls: Vec<String> = raw
+        .split([',', ';', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if !urls.iter().any(|u| u == BUILTIN_UPDATE_URL) {
+        urls.push(BUILTIN_UPDATE_URL.to_string());
     }
+    urls
+}
+
+/// 检查更新（同步 HTTP 请求，应在后台线程调用；支持逗号分隔多源按顺序自动回退）。
+pub fn check_for_update(update_url: &str) -> Result<UpdateInfo> {
+    let candidates = resolve_update_urls(update_url);
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent(format!("oa-info/{CURRENT_VERSION}"))
         .build()
         .map_err(|_| E9Error::Network)?;
 
-    let resp = client.get(url).send().map_err(|e| {
-        if e.is_timeout() {
-            E9Error::Timeout
-        } else {
-            E9Error::Network
+    let mut last_err = E9Error::Network;
+    for url in &candidates {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            last_err = E9Error::Config("更新源地址必须以 http:// 或 https:// 开头。".to_string());
+            continue;
         }
-    })?;
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(E9Error::HttpStatus(status));
+        let resp = match client.get(url).header("X-OA-Client", "oa-info").send() {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = if e.is_timeout() {
+                    E9Error::Timeout
+                } else {
+                    E9Error::Network
+                };
+                continue;
+            }
+        };
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            last_err = E9Error::HttpStatus(status);
+            continue;
+        }
+        let body: Value = match resp.json() {
+            Ok(v) => v,
+            Err(_) => {
+                last_err =
+                    E9Error::Config("更新清单格式无效（服务端未返回有效 JSON）。".to_string());
+                continue;
+            }
+        };
+        match parse_update_response(&body, current_platform_key(), CURRENT_VERSION) {
+            Ok(info) => return Ok(info),
+            Err(e) => last_err = e,
+        }
     }
-    let body: Value = resp.json().map_err(|_| {
-        E9Error::Config("更新清单格式无效（服务端未返回有效 JSON）。".to_string())
-    })?;
-    parse_update_response(&body, current_platform_key(), CURRENT_VERSION)
+    Err(last_err)
 }
 
 /// 解析 `latest.json` 或 GitHub Releases API 响应体（纯函数，便于单测）。
@@ -246,6 +286,31 @@ pub fn download_and_apply_update_with_progress(
     info: &UpdateInfo,
     mut on_progress: impl FnMut(DownloadProgress),
 ) -> Result<()> {
+    let dl_url = info.download_url.trim();
+    if !dl_url.starts_with("https://") && !dl_url.starts_with("http://") {
+        return Err(E9Error::Config(
+            "更新包下载地址无效（必须以 https:// 或 http:// 开头）。".to_string(),
+        ));
+    }
+    let expected_sha = info
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if dl_url.starts_with("http://") && expected_sha.is_none() {
+        return Err(E9Error::Config(
+            "安全拒绝：明文 HTTP 更新包必须提供 SHA-256 校验值，禁止无校验替换可执行文件。"
+                .to_string(),
+        ));
+    }
+    if let Some(hex) = expected_sha {
+        if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(E9Error::Config(
+                "更新清单中的 SHA-256 格式无效，已中止更新。".to_string(),
+            ));
+        }
+    }
+
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(300))
@@ -279,7 +344,9 @@ pub fn download_and_apply_update_with_progress(
             std::thread::sleep(Duration::from_millis(800));
         }
 
-        let mut req = client.get(&info.download_url);
+        let mut req = client
+            .get(&info.download_url)
+            .header("X-OA-Client", "oa-info");
         if downloaded_so_far > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={downloaded_so_far}-"));
         }
@@ -290,7 +357,7 @@ pub fn download_and_apply_update_with_progress(
                 last_err = Some(if e.is_timeout() {
                     "连接更新服务器超时".to_string()
                 } else {
-                    format!("无法连接更新服务器（{e}）")
+                    "无法连接更新服务器，请检查网络连接".to_string()
                 });
                 continue;
             }
@@ -330,8 +397,8 @@ pub fn download_and_apply_update_with_progress(
                         total,
                     });
                 }
-                Err(e) => {
-                    stream_err = Some(format!("下载流中断（{e}）"));
+                Err(_) => {
+                    stream_err = Some("下载流中断，正在重试".to_string());
                     break;
                 }
             }
@@ -357,7 +424,7 @@ pub fn download_and_apply_update_with_progress(
 
     if let Some(err_msg) = last_err {
         return Err(E9Error::Config(format!(
-            "{err_msg}。请确认当前网络或系统代理可访问 GitHub Releases（objects.githubusercontent.com）后重试。"
+            "{err_msg}。请检查当前网络连接后重试。"
         )));
     }
 
@@ -514,4 +581,86 @@ fn apply_and_relaunch(staged_bin: &Path, current_exe: &Path) -> Result<()> {
         .spawn()
         .map_err(|e| E9Error::Config(format!("重启新版本失败：{e}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn semver_comparison_handles_v_prefix_and_prerelease() {
+        assert!(is_newer_version("v0.2.0", "0.1.14"));
+        assert!(is_newer_version("0.1.15", "v0.1.14"));
+        assert!(!is_newer_version("0.1.14", "0.1.14"));
+        assert!(!is_newer_version("0.1.13", "0.1.14"));
+    }
+
+    #[test]
+    fn parse_update_response_supports_manifest_and_github_api() {
+        let manifest = json!({
+            "version": "0.2.0",
+            "pub_date": "2026-12-31",
+            "notes": "release notes",
+            "platforms": {
+                "windows-x86_64": {
+                    "url": "https://example.com/oa-info.zip",
+                    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                }
+            }
+        });
+        let info = parse_update_response(&manifest, "windows-x86_64", "0.1.14").expect("manifest");
+        assert!(info.has_update);
+        assert_eq!(info.latest_version, "0.2.0");
+        assert!(info.sha256.is_some());
+
+        let gh = json!({
+            "tag_name": "v0.2.1",
+            "published_at": "2026-12-31T00:00:00Z",
+            "body": "notes",
+            "assets": [
+                {
+                    "name": "oa-info-windows-x86_64.zip",
+                    "browser_download_url": "https://github.com/example/oa-info.zip"
+                }
+            ]
+        });
+        let gh_info = parse_update_response(&gh, "windows-x86_64", "0.1.14").expect("gh");
+        assert!(gh_info.has_update);
+        assert_eq!(gh_info.latest_version, "0.2.1");
+    }
+
+    #[test]
+    fn download_rejects_unverified_http_and_invalid_sha256() {
+        let http_no_sha = UpdateInfo {
+            current_version: "0.1.14".into(),
+            latest_version: "0.1.15".into(),
+            pub_date: String::new(),
+            notes: String::new(),
+            download_url: "http://10.0.0.1/oa-info.zip".into(),
+            sha256: None,
+            has_update: true,
+        };
+        let err = download_and_apply_update(&http_no_sha).unwrap_err();
+        assert!(err.to_string().contains("SHA-256"));
+
+        let bad_sha = UpdateInfo {
+            download_url: "https://example.com/oa-info.zip".into(),
+            sha256: Some("not-a-valid-hex".into()),
+            ..http_no_sha
+        };
+        let err2 = download_and_apply_update(&bad_sha).unwrap_err();
+        assert!(err2.to_string().contains("SHA-256"));
+    }
+
+    #[test]
+    fn resolve_update_urls_splits_and_appends_official_fallback() {
+        let urls = resolve_update_urls("https://update.example.com/latest.json");
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0], "https://update.example.com/latest.json");
+        assert_eq!(urls[1], BUILTIN_UPDATE_URL);
+
+        let dedup = resolve_update_urls(BUILTIN_UPDATE_URL);
+        assert_eq!(dedup, vec![BUILTIN_UPDATE_URL.to_string()]);
+    }
 }

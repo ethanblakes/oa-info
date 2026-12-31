@@ -33,7 +33,26 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::app_state::RootView;
 use crate::mcp::McpRegistry;
 
-/// 初始化日志：`{config_dir}/oa-info/logs/app.log`，按启动覆盖。
+/// 启动前轮转历史日志文件，最多保留最近 `keep` 份（`app.log.1` .. `app.log.{keep}`），
+/// 避免崩溃重启后丢失上次现场日志。
+fn rotate_logs(dir: &std::path::Path, keep: usize) {
+    let current = dir.join("app.log");
+    if !current.exists() {
+        return;
+    }
+    let oldest = dir.join(format!("app.log.{keep}"));
+    let _ = fs::remove_file(&oldest);
+    for idx in (1..keep).rev() {
+        let src = dir.join(format!("app.log.{idx}"));
+        let dst = dir.join(format!("app.log.{}", idx + 1));
+        if src.exists() {
+            let _ = fs::rename(&src, &dst);
+        }
+    }
+    let _ = fs::rename(&current, dir.join("app.log.1"));
+}
+
+/// 初始化日志：`{config_dir}/oa-info/logs/app.log`，启动时自动轮转保留最近 4 份。
 ///
 /// 任一环节失败（目录不可建/文件不可写）降级为 stderr 输出，不崩溃。
 /// 脱敏由调用方保证：全链路只记录事件名/状态码/错误变体，不记录值。
@@ -42,7 +61,7 @@ fn init_logging() {
         .map(|dir| dir.join("oa-info").join("logs"))
         .and_then(|dir| {
             fs::create_dir_all(&dir).ok()?;
-            // 按启动覆盖（v1 单文件；滚动策略后续版本再议）。
+            rotate_logs(&dir, 4);
             File::create(dir.join("app.log")).ok()
         });
     let builder = tracing_subscriber::fmt()
@@ -62,6 +81,9 @@ fn init_logging() {
 }
 
 fn main() {
+    if !tray::try_acquire_single_instance() {
+        return;
+    }
     init_logging();
     tracing::info!("应用启动");
     let mcp_registry = McpRegistry::new();
@@ -101,6 +123,9 @@ fn main() {
                         tray::set_window_icon(hwnd_raw);
                         tray::start_tray(hwnd_raw, mcp_info_win.url.clone());
                         window.on_window_should_close(cx, move |_window, _cx| {
+                            if tray::is_quitting() {
+                                return true;
+                            }
                             tray::hide_window(hwnd_raw);
                             false
                         });

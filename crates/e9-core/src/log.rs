@@ -613,6 +613,7 @@ pub fn sync_log_to_cache(
         if local_len < target_end {
             let mut file = OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .write(true)
                 .open(&data_path)
                 .map_err(|e| E9Error::Config(format!("打开日志缓存文件失败：{e}")))?;
@@ -774,6 +775,7 @@ pub struct LogSearchResult {
 }
 
 /// 断点续传/增量同步日志到本地缓存后，按关键字搜索并返回上下文。
+#[allow(clippy::too_many_arguments)]
 pub fn search_log(
     client: &OaClient,
     env_id: &str,

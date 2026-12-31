@@ -23,15 +23,19 @@ dirs.workspace = true
 uuid.workspace = true
 # 获取原生窗口句柄（关闭进托盘 / 设置窗口图标）
 raw-window-handle = "0.6"
+# 事件驱动唤醒 UI 审批队列（替代 200ms 轮询；已在 Cargo.lock 中由 gpui 间接依赖）
+async-channel = "2.5"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

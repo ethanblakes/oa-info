@@ -87,10 +87,17 @@ pub fn is_ssh_url(url: &str) -> bool {
             && trimmed.contains('@'))
 }
 
-/// 探测本机可用的 `git` 可执行文件路径。
+static GIT_BIN_CACHE: OnceLock<PathBuf> = OnceLock::new();
+
+/// 探测本机可用的 `git` 可执行文件路径（成功结果进程级缓存，避免每次调用额外派生探测进程）。
 pub fn find_git_binary() -> GitResult<PathBuf> {
+    if let Some(cached) = GIT_BIN_CACHE.get() {
+        return Ok(cached.clone());
+    }
     if command_exists("git") {
-        return Ok(PathBuf::from("git"));
+        let pb = PathBuf::from("git");
+        let _ = GIT_BIN_CACHE.set(pb.clone());
+        return Ok(pb);
     }
     #[cfg(windows)]
     {
@@ -103,6 +110,7 @@ pub fn find_git_binary() -> GitResult<PathBuf> {
         for p in candidates {
             let pb = PathBuf::from(p);
             if pb.exists() {
+                let _ = GIT_BIN_CACHE.set(pb.clone());
                 return Ok(pb);
             }
         }
@@ -182,13 +190,20 @@ fn run_git(
             );
         }
     } else {
-        // 内网自建 GitLab/Gitea 常使用自签名证书
-        cmd.arg("-c").arg("http.sslVerify=false");
+        // 通过环境变量注入临时 Git 配置，避免 Authorization 头暴露在进程命令行参数中
         if let Some(c) = creds {
             let encoded = BASE64.encode(format!("{}:{}", c.username, c.password));
-            cmd.arg("-c").arg("credential.helper=");
-            cmd.arg("-c")
-                .arg(format!("http.extraHeader=Authorization: Basic {encoded}"));
+            cmd.env("GIT_CONFIG_COUNT", "3")
+                .env("GIT_CONFIG_KEY_0", "http.sslVerify")
+                .env("GIT_CONFIG_VALUE_0", "false")
+                .env("GIT_CONFIG_KEY_1", "credential.helper")
+                .env("GIT_CONFIG_VALUE_1", "")
+                .env("GIT_CONFIG_KEY_2", "http.extraHeader")
+                .env("GIT_CONFIG_VALUE_2", format!("Authorization: Basic {encoded}"));
+        } else {
+            cmd.env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "http.sslVerify")
+                .env("GIT_CONFIG_VALUE_0", "false");
         }
     }
 

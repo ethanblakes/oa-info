@@ -18,7 +18,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  OA_INFO_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+  # 默认优先走国内免代理 Cloudflare Worker 加速域（客户端会自动兜底回退 GitHub 官方源）；
+  # 如需临时覆盖，可在仓库 Settings → Variables 中配置 OA_INFO_UPDATE_URL。
+  OA_INFO_UPDATE_URL: ${{ vars.OA_INFO_UPDATE_URL != '' && vars.OA_INFO_UPDATE_URL || 'https://oa-update.ppzhuya.com/latest.json' }}
 
 jobs:
   # 第一梯队：Windows + Linux（速度快，不卡 macOS 队列）
@@ -157,11 +159,15 @@ jobs:
               --generate-notes
           fi
 
-  # 第二梯队：单台 macOS (Intel 池，避开拥堵的 arm64 池) 同时构建 arm64 + x86_64
+  # 第二梯队：Apple Silicon (macos-14) + Thin LTO 构建 arm64 + x86_64（大幅降低内存与耗时，编完首个立即清盘防爆盘）
   build-macos:
     name: macos (arm64 + x86_64)
-    runs-on: macos-15-intel
-    timeout-minutes: 60
+    runs-on: macos-14
+    timeout-minutes: 90
+    env:
+      # macOS CI 使用 Thin LTO + 4 并行代码生成单元：内存占用降 60%+，速度翻倍，彻底规避 Fat LTO OOM/超时
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -174,19 +180,23 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-universal
+          key: macos-14-thin
 
-      - name: Build macOS ARM64 & x86_64 (release)
-        run: |
-          cargo build --release --workspace --target aarch64-apple-darwin
-          cargo build --release --workspace --target x86_64-apple-darwin
-
-      - name: Package macOS archives
+      - name: Build & package macOS ARM64 (release)
         run: |
           mkdir -p dist
-          chmod +x target/aarch64-apple-darwin/release/oa-info target/x86_64-apple-darwin/release/oa-info
+          cargo build --release --workspace --target aarch64-apple-darwin
+          chmod +x target/aarch64-apple-darwin/release/oa-info
           zip -j dist/oa-info-macos-aarch64.zip target/aarch64-apple-darwin/release/oa-info
+          # 立即清理 arm64 中间产物释放磁盘空间，避免双架构叠加导致磁盘不足
+          rm -rf target/aarch64-apple-darwin
+
+      - name: Build & package macOS x86_64 (release)
+        run: |
+          cargo build --release --workspace --target x86_64-apple-darwin
+          chmod +x target/x86_64-apple-darwin/release/oa-info
           zip -j dist/oa-info-macos-x86_64.zip target/x86_64-apple-darwin/release/oa-info
+          rm -rf target/x86_64-apple-darwin
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4

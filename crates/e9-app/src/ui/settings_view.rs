@@ -7,7 +7,7 @@
 
 use e9_core::config::config_path;
 use e9_core::query::BusinessDataScope;
-use e9_core::updater::{CURRENT_VERSION, DEFAULT_UPDATE_URL};
+use e9_core::updater::CURRENT_VERSION;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{div, px, rgb, Context, Div, SharedString};
@@ -683,10 +683,9 @@ fn render_about_and_update(root: &mut RootView, cx: &mut Context<RootView>) -> D
                     .child(
                         div()
                             .text_xs()
-                            .font_family("Consolas")
                             .text_color(rgb(TEXT_MUTED))
                             .truncate()
-                            .child(SharedString::from(format!("更新源：{DEFAULT_UPDATE_URL}"))),
+                            .child("更新渠道：官方在线更新服务（自动校验 SHA-256）"),
                     ),
             )
             .child(
@@ -701,6 +700,10 @@ fn render_about_and_update(root: &mut RootView, cx: &mut Context<RootView>) -> D
     );
 
     let cfg_path_str = config_path().to_string_lossy().into_owned();
+    let cache_dir_str = e9_core::config::cache_root_dir()
+        .to_string_lossy()
+        .into_owned();
+    let cache_size_str = e9_core::config::format_bytes(root.cache_usage_bytes);
     let keyring_ok = !root.keyring_banner;
     let security_card = section_card(
         "本地存储与安全机制",
@@ -715,6 +718,7 @@ fn render_about_and_update(root: &mut RootView, cx: &mut Context<RootView>) -> D
             .rounded(px(8.))
             .bg(rgb(SUB_SURFACE))
             .child(meta_line("配置文件路径", cfg_path_str))
+            .child(meta_line("本地缓存目录", format!("{cache_dir_str}（当前 {cache_size_str}）")))
             .child(meta_line(
                 "系统钥匙串状态",
                 if keyring_ok {
@@ -727,6 +731,49 @@ fn render_about_and_update(root: &mut RootView, cx: &mut Context<RootView>) -> D
                 "后台保活方式",
                 "点击关闭按钮自动缩入系统托盘持续保活，右键托盘图标可退出应用。".to_string(),
             )),
+    )
+    .child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(root.cache_toast.clone().unwrap_or_else(|| {
+                        SharedString::from(
+                            "可清理 Git 裸仓缓存与 E9 日志缓存（不影响已保存配置与凭证）。",
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("settings-refresh-cache")
+                            .outline()
+                            .compact()
+                            .label("刷新占用")
+                            .on_click(cx.listener(|root, _, _, cx| {
+                                root.refresh_cache_usage(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("settings-clear-cache")
+                            .outline()
+                            .compact()
+                            .label("清理缓存")
+                            .on_click(cx.listener(|root, _, _, cx| {
+                                root.clear_local_cache(cx);
+                            })),
+                    ),
+            ),
     );
 
     div()

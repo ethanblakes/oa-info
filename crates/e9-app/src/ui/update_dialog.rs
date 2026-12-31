@@ -1,6 +1,6 @@
 //! 应用内自动检测更新与一键下载更新弹窗（固定指向官方 GitHub Releases）。
 
-use e9_core::updater::{CURRENT_VERSION, DEFAULT_UPDATE_URL};
+use e9_core::updater::CURRENT_VERSION;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::Disableable as _;
@@ -62,10 +62,9 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Option<Div> {
         .child(
             div()
                 .text_xs()
-                .font_family("Consolas")
                 .text_color(rgb(TEXT_MUTED))
                 .truncate()
-                .child(SharedString::from(format!("更新源：{DEFAULT_UPDATE_URL}"))),
+                .child("更新渠道：官方在线更新服务（国内自动加速 · SHA-256 校验）"),
         );
 
     if let Some(upd) = info.as_ref().filter(|u| u.has_update) {

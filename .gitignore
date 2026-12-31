@@ -13,4 +13,10 @@
 .DS_Store
 Thumbs.db
 
+# Cloudflare Worker 代理本地构建产物与依赖
+deploy/**/node_modules/
+deploy/**/.cloudflare/
+deploy/**/.wrangler/
+deploy/**/package-lock.json
+
 # 注意：Cargo.lock 应当提交（桌面二进制应用，锁定依赖保证可复现构建）

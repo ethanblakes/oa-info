@@ -32,12 +32,13 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Option<Div> {
     let done_notice = state.done_notice.clone();
     let error = state.error.clone();
 
+    type ToggleHandler = Box<dyn Fn(&mut RootView, &mut Context<RootView>)>;
     let toggle_row = |id: &'static str,
                       label: &'static str,
                       hint: &'static str,
                       checked: bool,
                       disabled: bool,
-                      on_toggle: Box<dyn Fn(&mut RootView, &mut Context<RootView>)>| {
+                      on_toggle: ToggleHandler| {
         let mut row = div()
             .id(id)
             .flex()

@@ -34,6 +34,7 @@ pub struct CustomActionParam {
 /// 注册自定义 Action（`POST /api/integration/workflowflow/getInterfaceRegisterCustomOperation`）。
 ///
 /// 对应 `新增action.har` `[108]`：先做唯一性校验（best-effort），再提交注册。
+#[allow(clippy::too_many_arguments)]
 pub fn create_custom_action(
     client: &OaClient,
     action_id: &str,

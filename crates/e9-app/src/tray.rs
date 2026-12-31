@@ -8,31 +8,35 @@
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::thread;
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    };
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD,
         NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-        DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage,
-        RegisterClassW, SendMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
-        TranslateMessage, HICON, HWND_MESSAGE, ICON_BIG, ICON_SMALL, MF_SEPARATOR, MF_STRING,
-        MSG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-        WM_RBUTTONUP, WM_SETICON, WNDCLASSW,
+        DestroyMenu, DispatchMessageW, FindWindowExW, GetCursorPos, GetMessageW, PostMessageW,
+        PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, ShowWindow,
+        TrackPopupMenu, TranslateMessage, HICON, HWND_MESSAGE, ICON_BIG, ICON_SMALL, MF_SEPARATOR,
+        MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETICON, WNDCLASSW,
     };
 
     const WM_TRAYICON: u32 = WM_APP + 42;
+    const WM_SHOW_MAIN: u32 = WM_APP + 43;
     const CMD_SHOW: usize = 1001;
     const CMD_COPY_MCP: usize = 1002;
     const CMD_QUIT: usize = 1003;
@@ -41,8 +45,41 @@ mod imp {
 
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
     static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+    static SINGLE_INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
+    static QUITTING: AtomicBool = AtomicBool::new(false);
     static MCP_URL: OnceLock<Mutex<String>> = OnceLock::new();
     static ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
+
+    /// 单实例保护：若本机已有 oa-info 实例在运行，则向其托盘消息窗口发唤醒信号并返回 `false`。
+    pub fn try_acquire_single_instance() -> bool {
+        let name = to_wide("Local\\oa-info-single-instance-mutex");
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if handle.is_null() {
+                return true;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let class_name = to_wide("E9InfoTrayClass");
+                let existing = FindWindowExW(
+                    HWND_MESSAGE,
+                    std::ptr::null_mut(),
+                    class_name.as_ptr(),
+                    std::ptr::null(),
+                );
+                if !existing.is_null() {
+                    PostMessageW(existing, WM_SHOW_MAIN, 0, 0);
+                }
+                return false;
+            }
+            SINGLE_INSTANCE_MUTEX.store(handle as isize, Ordering::SeqCst);
+            true
+        }
+    }
+
+    /// 是否正由托盘菜单触发优雅退出（供 `on_window_should_close` 放行关闭事件）。
+    pub fn is_quitting() -> bool {
+        QUITTING.load(Ordering::SeqCst)
+    }
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -296,16 +333,25 @@ mod imp {
                                 copy_text_to_clipboard(&url);
                             }
                         } else if cmd == CMD_QUIT as i32 {
-                            // 先清理托盘图标再退出进程
+                            // 标记退出、清理托盘图标，向主窗口发送 WM_CLOSE 走正常析构退出链路
+                            QUITTING.store(true, Ordering::SeqCst);
                             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
                             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
                             nid.hWnd = hwnd;
                             nid.uID = TRAY_UID;
                             Shell_NotifyIconW(NIM_DELETE, &nid);
-                            std::process::exit(0);
+                            let main = MAIN_HWND.load(Ordering::SeqCst);
+                            if main != 0 {
+                                PostMessageW(main as HWND, WM_CLOSE, 0, 0);
+                            }
+                            PostQuitMessage(0);
                         }
                     }
                 }
+                0
+            }
+            WM_SHOW_MAIN => {
+                show_window(MAIN_HWND.load(Ordering::SeqCst));
                 0
             }
             WM_DESTROY => {
@@ -320,6 +366,12 @@ mod imp {
 #[cfg(not(windows))]
 #[allow(dead_code)]
 mod imp {
+    pub fn try_acquire_single_instance() -> bool {
+        true
+    }
+    pub fn is_quitting() -> bool {
+        false
+    }
     pub fn set_window_icon(_hwnd_raw: isize) {}
     pub fn hide_window(_hwnd_raw: isize) {}
     pub fn show_window(_hwnd_raw: isize) {}
@@ -329,5 +381,5 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{hide_window, set_window_icon, start_tray};
-pub use imp::{bring_main_window_to_front, notify};
+pub use imp::{hide_window, is_quitting, set_window_icon, start_tray};
+pub use imp::{bring_main_window_to_front, notify, try_acquire_single_instance};
