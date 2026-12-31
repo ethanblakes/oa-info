@@ -85,6 +85,35 @@ impl OaClient {
         self.request(Method::GET, path, None)
     }
 
+    /// 发送原始同源 HTTP 请求（供 E9 日志探测与 Range 分片流式读取使用）。
+    ///
+    /// 自动复用环境 CookieJar 与 TLS 信任策略，不自动跟随跨源重定向，可自定义单次超时与 Range 头。
+    pub fn send_raw(
+        &self,
+        method: Method,
+        path: &str,
+        range: Option<&str>,
+        timeout: std::time::Duration,
+    ) -> Result<reqwest::blocking::Response> {
+        let base_str = self.base.as_str().trim_end_matches('/');
+        let url = url::Url::parse(&format!("{base_str}{path}"))
+            .map_err(|_| E9Error::Config("接口路径无效".to_string()))?;
+        let origin = self.base.origin().ascii_serialization();
+        let referer = format!("{base_str}{LOGIN_REFERER}");
+        let mut req = self
+            .http
+            .request(method, url)
+            .timeout(timeout)
+            .header(ACCEPT, "*/*")
+            .header(ORIGIN, &origin)
+            .header(REFERER, &referer);
+        if let Some(r) = range {
+            req = req.header(reqwest::header::RANGE, r);
+        }
+        req.send()
+            .map_err(|e| classify_reqwest_error(&e, self.trust))
+    }
+
     /// POST 表单请求。
     pub fn post_form(&self, path: &str, form: &[(&str, &str)]) -> Result<OaResponse> {
         self.request(Method::POST, path, Some(form))

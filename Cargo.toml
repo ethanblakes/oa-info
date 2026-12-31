@@ -4,7 +4,7 @@ resolver = "2"
 members = ["crates/e9-core", "crates/e9-app"]
 
 [workspace.package]
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 rust-version = "1.88"
 

@@ -10,6 +10,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{div, px, rgb, rgba, Context, Div, SharedString};
 
 use crate::app_state::RootView;
+use crate::mcp::RepoAuthKind;
 use crate::ui::theme::{
     BORDER_STRONG, BORDER_SUBTLE, SAGE_BORDER, SAGE_DOT, SAGE_SOFT, SUB_SURFACE, SURFACE_WHITE,
     TEXT_MUTED, TEXT_PRIMARY,
@@ -18,12 +19,34 @@ use crate::ui::theme::{
 /// 渲染 SVN 账号密码验证遮罩弹窗（None 时不渲染）。
 pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Option<Div> {
     let prompt = root.svn_auth_prompt.as_ref()?;
+    let is_git = prompt.kind == RepoAuthKind::Git;
     let customer_name = prompt.customer_name.clone();
     let svn_url = prompt.svn_url.clone();
     let username = prompt.username.clone();
     let password = prompt.password.clone();
     let save = prompt.save;
     let error = prompt.error.clone();
+    let title_text = if is_git {
+        "Git 仓库账号 / Token 验证"
+    } else {
+        "SVN 仓库账号密码验证"
+    };
+    let subtitle_text = if is_git {
+        "智能体正在远程只读检索客户 Git 源码（HTTP/HTTPS 未检测到本机缓存凭证），请输入 Git 账号与密码或 Personal Access Token："
+    } else {
+        "智能体正在远程只读检索客户 SVN 源码（未检测到小乌龟本地缓存凭证），请输入 SVN 账号密码："
+    };
+    let user_label = if is_git { "Git 账号" } else { "SVN 账号" };
+    let pass_label = if is_git {
+        "Git 密码 / Personal Access Token"
+    } else {
+        "SVN 密码"
+    };
+    let save_hint = if is_git {
+        "仅在验证成功后加密存入系统钥匙串，下次 AI 查询该客户 Git 无需重复输入"
+    } else {
+        "仅在验证成功后加密存入系统钥匙串，下次 AI 查询该客户 SVN 无需重复输入"
+    };
 
     let save_row = div()
         .id("svn-auth-save-toggle")
@@ -64,7 +87,7 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Option<Div> {
                     div()
                         .text_xs()
                         .text_color(rgb(TEXT_MUTED))
-                        .child("仅在验证成功后加密存入系统钥匙串，下次 AI 查询该客户 SVN 无需重复输入"),
+                        .child(save_hint),
                 ),
         )
         .child(
@@ -95,12 +118,12 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Option<Div> {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(div().text_lg().child("SVN 仓库账号密码验证"))
+                .child(div().text_lg().child(title_text))
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgb(TEXT_MUTED))
-                        .child("智能体正在远程只读检索客户 SVN 源码（未检测到小乌龟本地缓存凭证），请输入 SVN 账号密码："),
+                        .child(subtitle_text),
                 ),
         )
         .child(
@@ -133,7 +156,7 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Option<Div> {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("SVN 账号"))
+                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(user_label))
                 .child(Input::new(&username)),
         )
         .child(
@@ -141,7 +164,7 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> Option<Div> {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child("SVN 密码"))
+                .child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(pass_label))
                 .child(Input::new(&password)),
         )
         .child(save_row)

@@ -149,6 +149,9 @@ pub struct AppConfig {
     /// 是否允许 MCP 执行写入操作（新增/挂载/启停 Action、修改流程表单 JS；默认开启，可在界面随时切换为只读）。
     #[serde(default = "default_mcp_write_enabled")]
     pub mcp_write_enabled: bool,
+    /// 是否允许 MCP 读取 E9 服务器二开/系统日志（`/log/...`、`/weaver/...`；默认关闭，可在设置中心手动开关）。
+    #[serde(default)]
+    pub mcp_log_read_enabled: bool,
     /// 业务数据 AI 免询问访问权限（默认全部关闭，需用户经 5 秒倒计时与免责声明确认后开启）。
     #[serde(default)]
     pub business_data: BusinessDataPermissions,
@@ -170,6 +173,7 @@ impl Default for AppConfig {
             update_url: String::new(),
             captcha_ai: CaptchaAiConfig::default(),
             mcp_write_enabled: default_mcp_write_enabled(),
+            mcp_log_read_enabled: false,
             business_data: BusinessDataPermissions::default(),
         }
     }

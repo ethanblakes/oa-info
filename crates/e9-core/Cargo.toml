@@ -25,6 +25,8 @@ dirs.workspace = true
 url.workspace = true
 tracing.workspace = true
 zip.workspace = true
+encoding_rs = "0.8"
+flate2 = "1"
 
 # 测试专用（TASK-04）：getrandom 已在依赖树中（rsa getrandom feature → crypto-common），
 # 此处仅作为 dev-dependency 显式引用其 SysRng 用于测试 RSA 密钥对运行时生成，不新增编译产物。

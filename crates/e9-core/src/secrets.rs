@@ -33,6 +33,8 @@ pub enum SecretKind {
     AiApiKey,
     /// 客户代码仓 SVN 认证凭证（JSON `{username, password}`，按 customer_id 存储）。
     SvnAuth,
+    /// 客户代码仓 Git HTTP(S) 认证凭证（JSON `{username, password}`，按 customer_id 存储）。
+    GitAuth,
 }
 
 impl SecretKind {
@@ -43,6 +45,7 @@ impl SecretKind {
             Self::Cookies => "cookies",
             Self::AiApiKey => "ai_api_key",
             Self::SvnAuth => "svn_auth",
+            Self::GitAuth => "git_auth",
         }
     }
 }

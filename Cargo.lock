@@ -1475,7 +1475,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e9-app"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "dirs 7.0.0",
  "e9-core",
@@ -1491,13 +1491,15 @@ dependencies = [
 
 [[package]]
 name = "e9-core"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "aes",
  "base64 0.23.1",
  "cipher",
  "cookie_store",
  "dirs 7.0.0",
+ "encoding_rs",
+ "flate2",
  "getrandom 0.4.4",
  "keyring",
  "reqwest 0.13.5",

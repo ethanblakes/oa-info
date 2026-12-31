@@ -24,12 +24,14 @@ use std::time::Duration;
 use e9_core::config::{BusinessDataPermissions, CustomerCard, Environment};
 use e9_core::e10::{self, E10_CATALOG};
 use e9_core::query::{
-    all_items, business_data_scope_for_query, execute, find, get_cube_record_detail,
+    all_items, business_data_scope_for_query, cube_overview, execute, find, get_cube_record_detail,
     get_ecode_file, get_ecode_sys_info, get_ecode_tree, get_mode_form_js, get_node_addin_actions,
     get_workflow_form_js, get_workflow_node_mode_info, get_workflow_request_detail,
-    list_ecode_folders, workflow_overview, BusinessDataScope, Category, ExecuteRequest, ParamKind,
-    Pipeline, QueryItem,
+    list_ecode_folders, resolve_workflow_id_by_name, workflow_overview, BusinessDataScope,
+    Category, ExecuteRequest, ParamKind, Pipeline, QueryItem,
 };
+use e9_core::git::{self, GitCreds, GitError};
+use e9_core::log as oa_log;
 use e9_core::secrets::{SecretKind, SecretStore};
 use e9_core::session::{self, ReloginCoordinator};
 use e9_core::snapshot::OfflineSnapshot;
@@ -121,10 +123,18 @@ pub struct BusinessApprovalTicket {
     pub kind: BusinessApprovalKind,
 }
 
-/// UI 侧可见的 SVN 账号密码认证请求快照。
+/// 代码仓类型（用于统一桌面端认证弹窗文案与钥匙串存储类型）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoAuthKind {
+    Svn,
+    Git,
+}
+
+/// UI 侧可见的代码仓（SVN / Git HTTP）账号密码认证请求快照。
 #[derive(Debug, Clone)]
 pub struct SvnAuthTicket {
     pub id: u64,
+    pub kind: RepoAuthKind,
     pub customer_name: String,
     pub svn_url: String,
 }
@@ -164,6 +174,8 @@ pub struct McpRegistry {
     relogin: Arc<ReloginCoordinator>,
     /// 是否允许 MCP 执行写入操作（新增/挂载/启停 Action、保存表单 JS）。
     write_enabled: Arc<AtomicBool>,
+    /// 是否允许 MCP 读取 E9 二开/系统日志（`/log/...`、`/weaver/...`；默认关闭）。
+    log_read_enabled: Arc<AtomicBool>,
     /// 业务数据免询问权限开关（默认全部关闭；仅可由桌面端用户经 5 秒倒计时与免责声明确认后开启）。
     business_perms: Arc<RwLock<BusinessDataPermissions>>,
     /// 待桌面端用户审批的业务数据请求队列。
@@ -216,6 +228,120 @@ impl McpRegistry {
             );
         }
         Ok(())
+    }
+
+    /// 设置是否允许 MCP 读取 E9 二开/系统日志。
+    pub fn set_log_read_enabled(&self, enabled: bool) {
+        self.log_read_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// 当前是否允许 MCP 读取 E9 二开/系统日志。
+    pub fn is_log_read_enabled(&self) -> bool {
+        self.log_read_enabled.load(Ordering::Relaxed)
+    }
+
+    /// 校验 E9 日志读取权限，未开启时返回明确中文提示。
+    fn ensure_log_read_allowed(&self) -> Result<(), String> {
+        if !self.is_log_read_enabled() {
+            return Err(
+                "当前已关闭「E9 二开与系统日志读取权限」（默认关闭）。请在 oa-info 桌面端「设置 → AI 与 MCP 权限」中手动开启后再调用日志工具。"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// 统一解析代码仓库目标（自动兼容 Git 与 SVN，默认优先 Git，无 Git 自动回退 SVN）。
+    fn resolve_repo_target(
+        &self,
+        args: &Value,
+    ) -> Result<(RepoAuthKind, String, String, String), String> {
+        let backend = args
+            .get("backend")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "auto".to_string());
+        if let Some(raw_url) = args
+            .get("repo_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let kind = match backend.as_str() {
+                "git" => RepoAuthKind::Git,
+                "svn" => RepoAuthKind::Svn,
+                _ => {
+                    let lower = raw_url.to_ascii_lowercase();
+                    if lower.starts_with("svn://")
+                        || lower.starts_with("svn+ssh://")
+                        || lower.contains("/svn/")
+                    {
+                        RepoAuthKind::Svn
+                    } else {
+                        RepoAuthKind::Git
+                    }
+                }
+            };
+            return Ok((kind, raw_url.to_string(), raw_url.to_string(), raw_url.to_string()));
+        }
+        if args
+            .get("git_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some()
+        {
+            let (ckey, cname, url) = self.resolve_git_target(args)?;
+            return Ok((RepoAuthKind::Git, ckey, cname, url));
+        }
+        if args
+            .get("svn_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some()
+        {
+            let (ckey, cname, url) = self.resolve_svn_target(args)?;
+            return Ok((RepoAuthKind::Svn, ckey, cname, url));
+        }
+        match backend.as_str() {
+            "git" => {
+                let (ckey, cname, url) = self.resolve_git_target(args)?;
+                Ok((RepoAuthKind::Git, ckey, cname, url))
+            }
+            "svn" => {
+                let (ckey, cname, url) = self.resolve_svn_target(args)?;
+                Ok((RepoAuthKind::Svn, ckey, cname, url))
+            }
+            _ => {
+                if let Ok((ckey, cname, url)) = self.resolve_git_target(args) {
+                    return Ok((RepoAuthKind::Git, ckey, cname, url));
+                }
+                if let Ok((ckey, cname, url)) = self.resolve_svn_target(args) {
+                    return Ok((RepoAuthKind::Svn, ckey, cname, url));
+                }
+                Err("未找到该客户或环境配置的 Git / SVN 仓库地址，请在「客户与代码仓」中填写，或直接传入 repo_url。".to_string())
+            }
+        }
+    }
+
+    /// 解析用于日志读取的在线 E9 连接（仅支持在线 E9 环境）。
+    fn resolve_live_e9_for_log(&self, env_id: Option<&str>) -> Result<(String, String, OaClient), String> {
+        self.ensure_log_read_allowed()?;
+        let conn = self.resolve(env_id)?;
+        if !conn.system_kind.eq_ignore_ascii_case("E9") {
+            return Err(format!(
+                "环境「{}」为 {} 系统，当前日志获取工具仅支持泛微 E9。",
+                conn.name, conn.system_kind
+            ));
+        }
+        match conn.backend {
+            ConnectionBackend::Live(client) => Ok((conn.env_id, conn.name, client)),
+            ConnectionBackend::Offline(_) => Err(format!(
+                "环境「{}」为离线快照，无法在线获取服务器日志文件，请指定已登录的在线 E9 环境。",
+                conn.name
+            )),
+        }
     }
 
     /// 同步业务数据免询问权限配置（由桌面端加载或确认修改后调用）。
@@ -477,23 +603,25 @@ impl McpRegistry {
         }
     }
 
-    fn wait_for_svn_auth(
+    fn wait_for_repo_auth(
         &self,
+        kind: RepoAuthKind,
         customer_name: &str,
-        svn_url: &str,
+        repo_url: &str,
     ) -> Result<SvnAuthSubmission, String> {
         let id = self.next_approval_id.fetch_add(1, Ordering::SeqCst) + 1;
         let result = Arc::new((Mutex::new(None::<Option<SvnAuthSubmission>>), Condvar::new()));
         let ticket = SvnAuthTicket {
             id,
+            kind,
             customer_name: customer_name.to_string(),
-            svn_url: svn_url.to_string(),
+            svn_url: repo_url.to_string(),
         };
         {
             let mut q = self
                 .pending_svn_auths
                 .lock()
-                .map_err(|_| "SVN 认证队列不可用".to_string())?;
+                .map_err(|_| "代码仓认证队列不可用".to_string())?;
             q.push_back(PendingSvnAuth {
                 id,
                 ticket,
@@ -501,21 +629,28 @@ impl McpRegistry {
             });
         }
 
-        crate::tray::notify(
-            "SVN 仓库需要账号密码验证",
-            &format!("智能体正在读取「{customer_name}」的 SVN 代码，请在桌面端输入 SVN 账号密码。"),
-        );
+        let (toast_title, toast_body) = match kind {
+            RepoAuthKind::Svn => (
+                "SVN 仓库需要账号密码验证",
+                format!("智能体正在读取「{customer_name}」的 SVN 代码，请在桌面端输入 SVN 账号密码。"),
+            ),
+            RepoAuthKind::Git => (
+                "Git 仓库需要账号 / Token 验证",
+                format!("智能体正在读取「{customer_name}」的 Git 代码，请在桌面端输入 Git 账号与密码/Token。"),
+            ),
+        };
+        crate::tray::notify(toast_title, &toast_body);
         crate::tray::bring_main_window_to_front();
 
         let (lock, cvar) = &*result;
         let mut guard = lock
             .lock()
-            .map_err(|_| "SVN 认证状态读取失败".to_string())?;
+            .map_err(|_| "代码仓认证状态读取失败".to_string())?;
         let timeout = Duration::from_secs(APPROVAL_WAIT_TIMEOUT_SECS);
         while guard.is_none() {
             let (g, wait_res) = cvar
                 .wait_timeout(guard, timeout)
-                .map_err(|_| "SVN 认证等待中断".to_string())?;
+                .map_err(|_| "代码仓认证等待中断".to_string())?;
             guard = g;
             if wait_res.timed_out() {
                 break;
@@ -524,10 +659,14 @@ impl McpRegistry {
         let outcome = guard.take();
         drop(guard);
 
+        let kind_label = match kind {
+            RepoAuthKind::Svn => "SVN",
+            RepoAuthKind::Git => "Git",
+        };
         match outcome {
             Some(Some(sub)) => Ok(sub),
             Some(None) => Err(format!(
-                "用户已取消「{customer_name}」的 SVN 账号密码验证。"
+                "用户已取消「{customer_name}」的 {kind_label} 账号密码验证。"
             )),
             None => {
                 if let Ok(mut q) = self.pending_svn_auths.lock() {
@@ -536,7 +675,7 @@ impl McpRegistry {
                     }
                 }
                 Err(format!(
-                    "等待用户在桌面端输入 SVN 账号密码超时（{APPROVAL_WAIT_TIMEOUT_SECS} 秒）。"
+                    "等待用户在桌面端输入 {kind_label} 认证凭证超时（{APPROVAL_WAIT_TIMEOUT_SECS} 秒）。"
                 ))
             }
         }
@@ -554,7 +693,7 @@ impl McpRegistry {
         match op(saved.as_ref()) {
             Ok(val) => Ok(val),
             Err(SvnError::AuthRequired(_)) => {
-                let sub = self.wait_for_svn_auth(customer_name, svn_url)?;
+                let sub = self.wait_for_repo_auth(RepoAuthKind::Svn, customer_name, svn_url)?;
                 match op(Some(&sub.creds)) {
                     Ok(val) => {
                         if sub.save {
@@ -569,6 +708,125 @@ impl McpRegistry {
                 }
             }
             Err(other) => Err(format!("SVN 查询失败：{other}")),
+        }
+    }
+
+    /// 根据参数解析目标 Git 仓库信息：支持传 `git_url`、`customer`（ID 或名称）或 `env_id`（自动反查关联客户卡片）。
+    fn resolve_git_target(&self, args: &Value) -> Result<(String, String, String), String> {
+        if let Some(raw_url) = args
+            .get("git_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let key = format!("git_url:{}", raw_url.trim_end_matches('/'));
+            return Ok((key, "自定义 Git 仓库".to_string(), raw_url.to_string()));
+        }
+
+        let customers = self.list_customers();
+        if let Some(cust_q) = args
+            .get("customer")
+            .or_else(|| args.get("customer_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let found = customers
+                .iter()
+                .find(|c| c.id == cust_q || c.name == cust_q)
+                .or_else(|| {
+                    let q_lower = cust_q.to_lowercase();
+                    customers
+                        .iter()
+                        .find(|c| c.name.to_lowercase().contains(&q_lower))
+                })
+                .ok_or_else(|| {
+                    format!("未找到客户「{cust_q}」。请先调用 e9_list_customers 查看已维护的客户卡片与 Git 地址。")
+                })?;
+            let url = found.git_url.trim();
+            if url.is_empty() {
+                return Err(format!("客户「{}」的卡片未填写 Git 地址。", found.name));
+            }
+            return Ok((found.id.clone(), found.name.clone(), url.to_string()));
+        }
+
+        let env_id = args.get("env_id").and_then(Value::as_str);
+        if let Ok(conn) = self.resolve(env_id) {
+            if let Some(cid) = conn.customer_id.as_deref() {
+                if let Some(c) = customers.iter().find(|card| card.id == cid) {
+                    let url = c.git_url.trim();
+                    if !url.is_empty() {
+                        return Ok((c.id.clone(), c.name.clone(), url.to_string()));
+                    }
+                    return Err(format!(
+                        "环境「{}」关联的客户「{}」未填写 Git 地址。",
+                        conn.name, c.name
+                    ));
+                }
+            }
+            return Err(format!(
+                "环境「{}」尚未关联客户卡片或未配置 Git 地址；请传入 customer（客户名/ID）或 git_url。",
+                conn.name
+            ));
+        }
+
+        let git_customers: Vec<&CustomerCard> = customers
+            .iter()
+            .filter(|c| !c.git_url.trim().is_empty())
+            .collect();
+        if git_customers.len() == 1 {
+            let c = git_customers[0];
+            return Ok((c.id.clone(), c.name.clone(), c.git_url.trim().to_string()));
+        }
+
+        Err("请传入 customer（客户名称或 ID）、env_id 或 git_url 指定要查询的 Git 仓库。可先调用 e9_list_customers 查看。".to_string())
+    }
+
+    fn load_saved_git_creds(&self, customer_key: &str) -> Option<GitCreds> {
+        let secrets = self.secrets.read().ok()?.clone()?;
+        let raw = secrets.get(customer_key, SecretKind::GitAuth).ok()??;
+        serde_json::from_str::<GitCreds>(&raw).ok()
+    }
+
+    fn save_git_creds(&self, customer_key: &str, creds: &GitCreds) {
+        if let Some(secrets) = self.secrets.read().ok().and_then(|g| g.clone()) {
+            if let Ok(json_str) = serde_json::to_string(creds) {
+                let _ = secrets.set(customer_key, SecretKind::GitAuth, &json_str);
+            }
+        }
+    }
+
+    /// 执行只读 Git 操作：SSH 自动复用本机密钥；HTTP(S) 优先复用钥匙串或 GCM，失败时弹窗请求账号/Token。
+    fn run_git_with_auth<T>(
+        &self,
+        customer_key: &str,
+        customer_name: &str,
+        git_url: &str,
+        mut op: impl FnMut(Option<&GitCreds>) -> git::GitResult<T>,
+    ) -> Result<T, String> {
+        let saved = self.load_saved_git_creds(customer_key);
+        match op(saved.as_ref()) {
+            Ok(val) => Ok(val),
+            Err(GitError::AuthRequired(_)) => {
+                let sub = self.wait_for_repo_auth(RepoAuthKind::Git, customer_name, git_url)?;
+                let git_creds = GitCreds {
+                    username: sub.creds.username,
+                    password: sub.creds.password,
+                };
+                match op(Some(&git_creds)) {
+                    Ok(val) => {
+                        if sub.save {
+                            self.save_git_creds(customer_key, &git_creds);
+                        }
+                        Ok(val)
+                    }
+                    Err(GitError::AuthRequired(e2)) => {
+                        Err(format!("Git 账号或密码/Token 验证失败，请核对后重试：{e2}"))
+                    }
+                    Err(other) => Err(format!("Git 查询失败：{other}")),
+                }
+            }
+            Err(other) => Err(format!("Git 查询失败：{other}")),
         }
     }
 
@@ -1283,7 +1541,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "e9_workflow_overview",
-            "description": "一键获取某个流程的系统全景信息：流程基本信息、关联的 formId/isBill、表单表结构（全部主表/明细表字段清单与数据库类型）、全部流程节点列表，以及每个节点挂载的节点前附加操作（pre_actions）和节点后附加操作（post_actions，含外部接口 Action 名称/ID 等）。适用于回答「某个流程的表结构是什么」「有哪些节点」「哪些节点挂了附加操作、叫什么」等系统性问题。",
+            "description": "一键获取某个流程的系统全景信息：流程基本信息、关联的 formId/isBill、表单表结构（全部主表/明细表字段清单与数据库类型）、全部流程节点列表，以及每个节点挂载的节点前附加操作（pre_actions）和节点后附加操作（post_actions，含外部接口 Action 名称/ID 等）。支持直接传 workflow_id 或 workflow_name（名称关键词），一步直达。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1293,27 +1551,30 @@ fn tool_definitions() -> Vec<Value> {
                     },
                     "workflow_id": {
                         "type": "string",
-                        "description": "必填。流程 ID（workflowId）。若不知道 ID，请先调用 e9_query(query_id=\"wf.path.list\", params={\"workflowName\":\"关键词\"}) 查找。"
+                        "description": "流程 ID（workflowId）；与 workflow_name 二选一。"
+                    },
+                    "workflow_name": {
+                        "type": "string",
+                        "description": "可选。流程名称关键词（未传 workflow_id 时自动检索并定位唯一流程，省去先查 wf.path.list）。"
                     },
                     "include_node_actions": {
                         "type": "boolean",
                         "description": "可选。是否逐节点拉取前/后附加操作，默认 true。"
                     }
-                },
-                "required": ["workflow_id"]
+                }
             }
         }),
         json!({
-            "name": "e9_get_workflow_node_mode_info",
-            "description": "获取流程指定节点的表单显示模板信息（返回 formid、mode.modeid 即 layoutid、显示类型等），可用于进一步查看该节点的表单 JS。",
+            "name": "e9_cube_overview",
+            "description": "【建模全景·一步直达】一键聚合指定建模模块（Cube）的基本信息、关联 formId、主表与明细表全部字段结构、所有布局列表（含 layoutId，可直接传给 e9_get_mode_form_js 读 JS）以及页面扩展/自定义按钮清单，省去分步查询 4~5 个接口。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "env_id": { "type": "string", "description": "可选。目标环境 ID 或名称。" },
-                    "workflow_id": { "type": "string", "description": "必填。流程 ID。" },
-                    "node_id": { "type": "string", "description": "必填。节点 ID。" }
+                    "env_id": { "type": "string", "description": "可选。目标 E9 环境 ID 或名称。" },
+                    "mode_id": { "type": "string", "description": "必填。建模模块 ID（modeId）。" },
+                    "app_id": { "type": "string", "description": "可选。所属建模应用 ID（appId），通常可省略。" }
                 },
-                "required": ["workflow_id", "node_id"]
+                "required": ["mode_id"]
             }
         }),
         json!({
@@ -1672,47 +1933,52 @@ fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "e9_svn_list",
-            "description": "【只读·免检出】列出指定客户 SVN 仓库的目录内容（无需本地 checkout）。自动复用本机 TortoiseSVN（小乌龟）已保存的登录态；若未登录会自动在 oa-info 桌面端弹出 SVN 账号密码验证框并支持保存至系统钥匙串。",
+            "name": "e9_repo_list",
+            "description": "【统一代码仓·只读免检出】列出客户 Git 或 SVN 仓库的目录结构（Git 同时返回分支列表）。默认自动按客户卡片配置优先走 Git、无 Git 自动回退 SVN，也支持 backend 显式指定。未登录时自动弹窗认证并可保存到钥匙串。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "customer": { "type": "string", "description": "可选。客户名称或 ID（见 e9_list_customers）。" },
-                    "env_id": { "type": "string", "description": "可选。OA 环境 ID 或名称，自动反查关联客户卡片的 SVN 地址。" },
-                    "svn_url": { "type": "string", "description": "可选。直接指定 SVN 仓库根地址（优先于 customer/env_id）。" },
+                    "customer": { "type": "string", "description": "可选。客户名称或 ID。" },
+                    "env_id": { "type": "string", "description": "可选。OA 环境 ID 或名称，自动反查关联客户卡片的 Git/SVN 地址。" },
+                    "repo_url": { "type": "string", "description": "可选。直接指定 Git 或 SVN 仓库地址。" },
+                    "backend": { "type": "string", "enum": ["auto", "git", "svn"], "description": "可选。仓库类型，默认 auto（优先 Git，无 Git 用 SVN）。" },
                     "subpath": { "type": "string", "description": "可选。仓库内相对子目录路径，留空列根目录。" },
-                    "recursive": { "type": "boolean", "description": "可选。是否递归列出所有子目录，默认 false。" },
+                    "ref": { "type": "string", "description": "可选。Git 分支/Tag/commit，默认 HEAD（SVN 忽略）。" },
+                    "recursive": { "type": "boolean", "description": "可选。是否递归列出子目录，默认 false。" },
                     "max_entries": { "type": "integer", "description": "可选。最多返回条数，默认 100，最大 500。" }
                 }
             }
         }),
         json!({
-            "name": "e9_svn_find_files",
-            "description": "【只读·免检出】按文件名或 Java 类名（支持全限定名如 com.sxebu.bip.action.BipSyncAction 或简称）在客户 SVN 仓库中检索匹配的代码文件路径（内置 5 分钟目录树缓存，快速定位后配合 e9_svn_read_file 读取源码）。",
+            "name": "e9_repo_find_files",
+            "description": "【统一代码仓·只读检索】按文件名、路径片段或 Java 类名（如 com.sxebu.bip.action.BipSyncAction 或简称）在客户 Git/SVN 仓库中检索文件路径。若只需读单个已知类名的源码，可直接调用 e9_repo_read_file 一步到位。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "keyword": { "type": "string", "description": "必填。文件名、路径片段或 Java 类名关键词。" },
                     "customer": { "type": "string", "description": "可选。客户名称或 ID。" },
-                    "env_id": { "type": "string", "description": "可选。OA 环境 ID 或名称（自动反查客户卡片 SVN 地址）。" },
-                    "svn_url": { "type": "string", "description": "可选。直接指定 SVN 地址。" },
+                    "env_id": { "type": "string", "description": "可选。OA 环境 ID 或名称。" },
+                    "repo_url": { "type": "string", "description": "可选。直接指定仓库地址。" },
+                    "backend": { "type": "string", "enum": ["auto", "git", "svn"], "description": "可选。仓库类型，默认 auto。" },
                     "subpath": { "type": "string", "description": "可选。限定搜索的子目录前缀。" },
+                    "ref": { "type": "string", "description": "可选。Git 分支/Tag/commit，默认 HEAD。" },
                     "max_results": { "type": "integer", "description": "可选。最多返回匹配路径数，默认 50，最大 200。" }
                 },
                 "required": ["keyword"]
             }
         }),
         json!({
-            "name": "e9_svn_read_file",
-            "description": "【只读·免检出】直接读取客户 SVN 仓库中指定代码文件的内容（支持按行号范围切片和指定历史版本号 revision），自动跳过二进制文件并附带行号。",
+            "name": "e9_repo_read_file",
+            "description": "【统一代码仓·一步读源码】读取客户 Git/SVN 仓库中的指定源码文件（自动跳过二进制文件并附带行号）。支持直接传相对路径，或直接传 Java 类名/简称（如 BipSyncAction、Log4jInit）——内部自动搜索并在唯一命中时直接返回源码，把「找文件+读文件」2 步合为 1 步！",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "file_path": { "type": "string", "description": "必填。文件在 SVN 仓库中的相对路径（可先由 e9_svn_find_files 获取）。" },
+                    "file_path": { "type": "string", "description": "必填。仓库内相对路径，或直接传 Java 全限定类名/文件名（如 BipSyncAction、log4j.properties）。" },
                     "customer": { "type": "string", "description": "可选。客户名称或 ID。" },
                     "env_id": { "type": "string", "description": "可选。OA 环境 ID 或名称。" },
-                    "svn_url": { "type": "string", "description": "可选。直接指定 SVN 地址。" },
-                    "revision": { "type": "string", "description": "可选。指定 SVN 版本号（如 \"18422\"），留空读 HEAD 最新版。" },
+                    "repo_url": { "type": "string", "description": "可选。直接指定仓库地址。" },
+                    "backend": { "type": "string", "enum": ["auto", "git", "svn"], "description": "可选。仓库类型，默认 auto。" },
+                    "ref": { "type": "string", "description": "可选。Git 分支/Tag/commit 或 SVN revision，留空读 HEAD。" },
                     "start_line": { "type": "integer", "description": "可选。起始行号（1 起），默认 1。" },
                     "end_line": { "type": "integer", "description": "可选。结束行号（默认最多返回 300 行）。" }
                 },
@@ -1720,19 +1986,42 @@ fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "e9_svn_log",
-            "description": "【只读·免检出】查询客户 SVN 仓库或指定文件的最近提交日志（修订号、提交人、时间、提交备注与变更文件清单）；若传入 diff_revision，则直接返回该次修订的代码改动 Diff。",
+            "name": "e9_repo_log",
+            "description": "【统一代码仓·提交历史与 Diff】查询客户 Git/SVN 仓库或指定文件的最近提交记录；传入 diff_ref（commit hash 或 SVN 修订号）时直接返回该次提交的代码 Diff。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "customer": { "type": "string", "description": "可选。客户名称或 ID。" },
                     "env_id": { "type": "string", "description": "可选。OA 环境 ID 或名称。" },
-                    "svn_url": { "type": "string", "description": "可选。直接指定 SVN 地址。" },
+                    "repo_url": { "type": "string", "description": "可选。直接指定仓库地址。" },
+                    "backend": { "type": "string", "enum": ["auto", "git", "svn"], "description": "可选。仓库类型，默认 auto。" },
                     "subpath": { "type": "string", "description": "可选。限定查询的文件或目录相对路径，留空查整个仓库。" },
+                    "ref": { "type": "string", "description": "可选。Git 分支/Tag/commit，默认 HEAD。" },
                     "limit": { "type": "integer", "description": "可选。返回最近提交条数，默认 10，最大 50。" },
-                    "include_changed_paths": { "type": "boolean", "description": "可选。是否包含每次提交的变更文件列表（-v），默认 true。" },
-                    "diff_revision": { "type": "string", "description": "可选。若指定修订号（如 \"18422\"），直接返回该次提交的代码 Diff。" }
+                    "include_changed_paths": { "type": "boolean", "description": "可选。是否包含变更文件列表，默认 true。" },
+                    "diff_ref": { "type": "string", "description": "可选。指定 commit hash（Git）或修订号（SVN）直接返回该次提交的 Diff。" }
                 }
+            }
+        }),
+        json!({
+            "name": "e9_log",
+            "description": "【E9 二开/系统日志·一步查当天与历史】读取或搜索 E9 服务器 /log/ 或 /weaver/ 下的日志文件（仅支持在线 E9 管理员登录态，需在桌面端开启「E9 二开与系统日志读取权限」）。\n- 传 keyword 自动进入 search 模式（2MB 分块断点续传+增量缓存，按关键字返回命中行及上下文）；不传 keyword 默认 tail 模式（HTTP Range 秒读末尾 N 行）；mode=\"probe\" 仅探测文件信息。\n- 传 date（如 2026-12-30 / 261230 / 2023-05）时自动探测 _yyMMdd、_yyyyMMdd、.yyyy-MM-dd、.zip、.gz 历史归档并一步直接读取/搜索，自动 GBK/UTF-8 转码。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "env_id": { "type": "string", "description": "可选。在线 E9 环境 ID 或名称。" },
+                    "path": { "type": "string", "description": "必填。日志基础路径或完整归档路径，如 /log/customlog/newbee/newbeelog 或 /log/customlog/customlog。" },
+                    "mode": { "type": "string", "enum": ["auto", "tail", "search", "probe"], "description": "可选。auto（默认：传 keyword 走 search，否则走 tail）、tail、search、probe。" },
+                    "date": { "type": "string", "description": "可选。历史日期（YYYY-MM-DD / YYYYMMDD / YYMMDD 如 261230 / YYYY-MM）；传入后自动定位该日归档文件并直接读取/搜索。" },
+                    "keyword": { "type": "string", "description": "search 模式必填。搜索关键字（单号、requestid、异常类名等，不区分大小写）。" },
+                    "lines": { "type": "integer", "description": "tail 模式可选。返回末尾行数，默认 200，最大 2000。" },
+                    "max_kb": { "type": "integer", "description": "tail 模式可选。Range 拉取末尾上限（KB），默认 256，范围 4~2048。" },
+                    "context_lines": { "type": "integer", "description": "search 模式可选。命中前后上下文行数，默认 3，最大 20。" },
+                    "max_matches": { "type": "integer", "description": "search 模式可选。最多命中条数，默认 50，最大 200。" },
+                    "from_tail": { "type": "boolean", "description": "search 模式可选。优先返回最新（末尾）命中，默认 true。" },
+                    "max_download_mb": { "type": "integer", "description": "search 模式可选。最大缓存下载上限（MB），默认 64，最大 256。" }
+                },
+                "required": ["path"]
             }
         }),
     ]
@@ -1764,9 +2053,19 @@ fn call_tool(name: &str, args: &Value, registry: &McpRegistry) -> (bool, String)
         })(),
         "e9_list_connections" => {
             let conns = registry.list_meta();
+            let perms = registry.business_data_permissions();
             Ok(json!({
                 "count": conns.len(),
                 "connections": conns,
+                "permissions": {
+                    "mcp_write_enabled": registry.is_write_enabled(),
+                    "mcp_log_read_enabled": registry.is_log_read_enabled(),
+                    "business_data": {
+                        "hrm": perms.hrm,
+                        "workflow_data": perms.workflow_data,
+                        "cube_data": perms.cube_data,
+                    }
+                }
             }))
         }
         "e9_list_queries" => {
@@ -1916,24 +2215,56 @@ fn call_tool(name: &str, args: &Value, registry: &McpRegistry) -> (bool, String)
         })(),
         "e9_workflow_overview" => (|| {
             let conn = registry.resolve(env_id)?;
-            let wf_id = args
+            let wf_id_opt = args
                 .get("workflow_id")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "缺少必填参数 workflow_id".to_string())?;
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let wf_name_opt = args
+                .get("workflow_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let include_actions = args
                 .get("include_node_actions")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             match &conn.backend {
-                ConnectionBackend::Offline(snap) => snap
-                    .workflow_overview(wf_id)
-                    .map_err(|e| format!("获取流程概览失败：{e}")),
+                ConnectionBackend::Offline(snap) => {
+                    let wf_id = wf_id_opt.ok_or_else(|| {
+                        "离线快照查询流程概览需要提供 workflow_id".to_string()
+                    })?;
+                    snap.workflow_overview(wf_id)
+                        .map_err(|e| format!("获取流程概览失败：{e}"))
+                }
                 ConnectionBackend::Live(_) => registry
                     .run_with_relogin(&conn, |client| {
-                        workflow_overview(client, wf_id, include_actions)
+                        let resolved_id = if let Some(id) = wf_id_opt {
+                            id.to_string()
+                        } else if let Some(name) = wf_name_opt {
+                            resolve_workflow_id_by_name(client, name)?
+                        } else {
+                            return Err(E9Error::MissingParam(
+                                "workflow_id 或 workflow_name".to_string(),
+                            ));
+                        };
+                        workflow_overview(client, &resolved_id, include_actions)
                     })
                     .map_err(|e| format!("获取流程概览失败：{e}")),
             }
+        })(),
+        "e9_cube_overview" => (|| {
+            let conn = registry.resolve(env_id)?;
+            let mode_id = args
+                .get("mode_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少必填参数 mode_id".to_string())?;
+            let app_id = args.get("app_id").and_then(Value::as_str);
+            registry
+                .run_with_relogin(&conn, |client| cube_overview(client, mode_id, app_id))
+                .map_err(|e| format!("获取建模模块全景失败：{e}"))
         })(),
         "e9_get_workflow_node_mode_info" => (|| {
             let conn = registry.resolve(env_id)?;
@@ -2818,6 +3149,475 @@ fn call_tool(name: &str, args: &Value, registry: &McpRegistry) -> (bool, String)
                 )
             })?;
             val["customer"] = Value::String(cname);
+            Ok(val)
+        })(),
+        "e9_git_list" => (|| {
+            let (ckey, cname, url) = registry.resolve_git_target(args)?;
+            let subpath = args.get("subpath").and_then(Value::as_str).unwrap_or("");
+            let git_ref = args.get("ref").and_then(Value::as_str);
+            let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+            let max_entries = args
+                .get("max_entries")
+                .and_then(Value::as_u64)
+                .unwrap_or(100) as usize;
+            let mut val = registry.run_git_with_auth(&ckey, &cname, &url, |creds| {
+                git::git_list(&url, subpath, git_ref, recursive, max_entries, creds)
+            })?;
+            val["customer"] = Value::String(cname);
+            Ok(val)
+        })(),
+        "e9_git_find_files" => (|| {
+            let (ckey, cname, url) = registry.resolve_git_target(args)?;
+            let keyword = args
+                .get("keyword")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 keyword".to_string())?;
+            let subpath = args.get("subpath").and_then(Value::as_str).unwrap_or("");
+            let git_ref = args.get("ref").and_then(Value::as_str);
+            let max_results = args
+                .get("max_results")
+                .and_then(Value::as_u64)
+                .unwrap_or(50) as usize;
+            let mut val = registry.run_git_with_auth(&ckey, &cname, &url, |creds| {
+                git::git_find_files(&url, keyword, subpath, git_ref, max_results, creds)
+            })?;
+            val["customer"] = Value::String(cname);
+            Ok(val)
+        })(),
+        "e9_git_read_file" => (|| {
+            let (ckey, cname, url) = registry.resolve_git_target(args)?;
+            let file_path = args
+                .get("file_path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少必填参数 file_path".to_string())?;
+            let git_ref = args.get("ref").and_then(Value::as_str);
+            let start_line = args
+                .get("start_line")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let end_line = args
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let mut val = registry.run_git_with_auth(&ckey, &cname, &url, |creds| {
+                git::git_read_file(&url, file_path, git_ref, start_line, end_line, creds)
+            })?;
+            val["customer"] = Value::String(cname);
+            Ok(val)
+        })(),
+        "e9_git_log" => (|| {
+            let (ckey, cname, url) = registry.resolve_git_target(args)?;
+            let subpath = args.get("subpath").and_then(Value::as_str).unwrap_or("");
+            let git_ref = args.get("ref").and_then(Value::as_str);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+            let include_changed_paths = args
+                .get("include_changed_paths")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let diff_commit = args.get("diff_commit").and_then(Value::as_str);
+            let mut val = registry.run_git_with_auth(&ckey, &cname, &url, |creds| {
+                git::git_log(
+                    &url,
+                    subpath,
+                    git_ref,
+                    limit,
+                    include_changed_paths,
+                    diff_commit,
+                    creds,
+                )
+            })?;
+            val["customer"] = Value::String(cname);
+            Ok(val)
+        })(),
+        "e9_repo_list" => (|| {
+            let (kind, ckey, cname, url) = registry.resolve_repo_target(args)?;
+            let subpath = args.get("subpath").and_then(Value::as_str).unwrap_or("");
+            let recursive = args
+                .get("recursive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_entries = args
+                .get("max_entries")
+                .and_then(Value::as_u64)
+                .unwrap_or(100) as usize;
+            let mut val = match kind {
+                RepoAuthKind::Git => {
+                    let git_ref = args.get("ref").and_then(Value::as_str);
+                    registry.run_git_with_auth(&ckey, &cname, &url, |creds| {
+                        git::git_list(&url, subpath, git_ref, recursive, max_entries, creds)
+                    })?
+                }
+                RepoAuthKind::Svn => registry.run_svn_with_auth(&ckey, &cname, &url, |creds| {
+                    svn::svn_list(&url, subpath, recursive, max_entries, creds)
+                })?,
+            };
+            val["backend"] = Value::String(match kind {
+                RepoAuthKind::Git => "git".to_string(),
+                RepoAuthKind::Svn => "svn".to_string(),
+            });
+            val["customer"] = Value::String(cname);
+            Ok(val)
+        })(),
+        "e9_repo_find_files" => (|| {
+            let (kind, ckey, cname, url) = registry.resolve_repo_target(args)?;
+            let keyword = args
+                .get("keyword")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少必填参数 keyword".to_string())?;
+            let subpath = args.get("subpath").and_then(Value::as_str).unwrap_or("");
+            let max_results = args
+                .get("max_results")
+                .and_then(Value::as_u64)
+                .unwrap_or(50) as usize;
+            let mut val = match kind {
+                RepoAuthKind::Git => {
+                    let git_ref = args.get("ref").and_then(Value::as_str);
+                    registry.run_git_with_auth(&ckey, &cname, &url, |creds| {
+                        git::git_find_files(&url, subpath, keyword, git_ref, max_results, creds)
+                    })?
+                }
+                RepoAuthKind::Svn => registry.run_svn_with_auth(&ckey, &cname, &url, |creds| {
+                    svn::svn_find_files(&url, subpath, keyword, max_results, creds)
+                })?,
+            };
+            val["backend"] = Value::String(match kind {
+                RepoAuthKind::Git => "git".to_string(),
+                RepoAuthKind::Svn => "svn".to_string(),
+            });
+            val["customer"] = Value::String(cname);
+            Ok(val)
+        })(),
+        "e9_repo_read_file" => (|| {
+            let (kind, ckey, cname, url) = registry.resolve_repo_target(args)?;
+            let raw_path = args
+                .get("file_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少必填参数 file_path".to_string())?;
+            let ref_or_rev = args
+                .get("ref")
+                .or_else(|| args.get("revision"))
+                .and_then(Value::as_str);
+            let start_line = args.get("start_line").and_then(Value::as_u64).map(|v| v as usize);
+            let end_line = args.get("end_line").and_then(Value::as_u64).map(|v| v as usize);
+
+            // 若传入的是类名或无斜杠短名，或直接读取失败，自动先搜文件；唯一命中直接读源码
+            let looks_like_query = !raw_path.contains('/') && !raw_path.contains('\\');
+            let read_one = |target_path: &str| -> Result<Value, String> {
+                match kind {
+                    RepoAuthKind::Git => registry.run_git_with_auth(&ckey, &cname, &url, |creds| {
+                        git::git_read_file(&url, target_path, ref_or_rev, start_line, end_line, creds)
+                    }),
+                    RepoAuthKind::Svn => registry.run_svn_with_auth(&ckey, &cname, &url, |creds| {
+                        svn::svn_read_file(&url, target_path, ref_or_rev, start_line, end_line, creds)
+                    }),
+                }
+            };
+
+            let mut val = if !looks_like_query {
+                match read_one(raw_path) {
+                    Ok(v) => v,
+                    Err(direct_err) => {
+                        // 直接读取失败时自动回退按文件名检索一次
+                        let found = match kind {
+                            RepoAuthKind::Git => registry.run_git_with_auth(&ckey, &cname, &url, |creds| {
+                                git::git_find_files(&url, "", raw_path, ref_or_rev, 10, creds)
+                            })?,
+                            RepoAuthKind::Svn => registry.run_svn_with_auth(&ckey, &cname, &url, |creds| {
+                                svn::svn_find_files(&url, "", raw_path, 10, creds)
+                            })?,
+                        };
+                        let matches: Vec<String> = found
+                            .get("matches")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.to_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if matches.len() == 1 {
+                            let mut v = read_one(&matches[0])?;
+                            v["resolved_path"] = Value::String(matches[0].clone());
+                            v
+                        } else if matches.len() > 1 {
+                            json!({
+                                "matched_multiple": true,
+                                "query": raw_path,
+                                "matches": matches,
+                                "hint": "命中多个文件，请从 matches 中选择精确路径再次调用 e9_repo_read_file。"
+                            })
+                        } else {
+                            return Err(direct_err);
+                        }
+                    }
+                }
+            } else {
+                let found = match kind {
+                    RepoAuthKind::Git => registry.run_git_with_auth(&ckey, &cname, &url, |creds| {
+                        git::git_find_files(&url, "", raw_path, ref_or_rev, 10, creds)
+                    })?,
+                    RepoAuthKind::Svn => registry.run_svn_with_auth(&ckey, &cname, &url, |creds| {
+                        svn::svn_find_files(&url, "", raw_path, 10, creds)
+                    })?,
+                };
+                let matches: Vec<String> = found
+                    .get("matches")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if matches.len() == 1 {
+                    let mut v = read_one(&matches[0])?;
+                    v["resolved_path"] = Value::String(matches[0].clone());
+                    v
+                } else if matches.len() > 1 {
+                    json!({
+                        "matched_multiple": true,
+                        "query": raw_path,
+                        "matches": matches,
+                        "hint": "命中多个文件，请从 matches 中选择精确路径再次调用 e9_repo_read_file。"
+                    })
+                } else {
+                    read_one(raw_path)?
+                }
+            };
+
+            val["backend"] = Value::String(match kind {
+                RepoAuthKind::Git => "git".to_string(),
+                RepoAuthKind::Svn => "svn".to_string(),
+            });
+            val["customer"] = Value::String(cname);
+            Ok(val)
+        })(),
+        "e9_repo_log" => (|| {
+            let (kind, ckey, cname, url) = registry.resolve_repo_target(args)?;
+            let subpath = args.get("subpath").and_then(Value::as_str).unwrap_or("");
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+            let include_changed_paths = args
+                .get("include_changed_paths")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let diff_ref = args
+                .get("diff_ref")
+                .or_else(|| args.get("diff_commit"))
+                .or_else(|| args.get("diff_revision"))
+                .and_then(Value::as_str);
+            let mut val = match kind {
+                RepoAuthKind::Git => {
+                    let git_ref = args.get("ref").and_then(Value::as_str);
+                    registry.run_git_with_auth(&ckey, &cname, &url, |creds| {
+                        git::git_log(
+                            &url,
+                            subpath,
+                            git_ref,
+                            limit,
+                            include_changed_paths,
+                            diff_ref,
+                            creds,
+                        )
+                    })?
+                }
+                RepoAuthKind::Svn => registry.run_svn_with_auth(&ckey, &cname, &url, |creds| {
+                    svn::svn_log(&url, subpath, limit, include_changed_paths, diff_ref, creds)
+                })?,
+            };
+            val["backend"] = Value::String(match kind {
+                RepoAuthKind::Git => "git".to_string(),
+                RepoAuthKind::Svn => "svn".to_string(),
+            });
+            val["customer"] = Value::String(cname);
+            Ok(val)
+        })(),
+        "e9_log" => (|| {
+            let (eid, ename, client) = registry.resolve_live_e9_for_log(env_id)?;
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少必填参数 path".to_string())?;
+            let date = args
+                .get("date")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let keyword = args
+                .get("keyword")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "auto".to_string());
+            let effective_mode = if mode == "auto" {
+                if keyword.is_some() {
+                    "search"
+                } else {
+                    "tail"
+                }
+            } else {
+                mode.as_str()
+            };
+
+            if effective_mode == "probe" {
+                let (base_info, archives) =
+                    oa_log::probe_log_with_date(&client, raw_path, date).map_err(|e| e.to_string())?;
+                return Ok(json!({
+                    "env": ename,
+                    "mode": "probe",
+                    "base": base_info,
+                    "date": date,
+                    "found_archives": archives,
+                }));
+            }
+
+            // 若传了 date，自动探测该日期的实际历史归档路径，一步直达
+            let (target_path, auto_archives) = if let Some(d) = date {
+                let (_base, archives) = oa_log::probe_log_with_date(&client, raw_path, Some(d))
+                    .map_err(|e| e.to_string())?;
+                let first = archives.first().ok_or_else(|| {
+                    format!(
+                        "未在 {raw_path} 下找到日期「{d}」的历史归档文件（已自动尝试 _yyMMdd / _yyyyMMdd / .yyyy-MM-dd / .zip / .gz 等格式；也请确认当前登录账号为系统管理员）。"
+                    )
+                })?;
+                (first.path.clone(), Some(archives))
+            } else {
+                (raw_path.to_string(), None)
+            };
+
+            let mut val = if effective_mode == "search" {
+                let kw = keyword.ok_or_else(|| "search 模式缺少必填参数 keyword".to_string())?;
+                let context_lines = args
+                    .get("context_lines")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3) as usize;
+                let max_matches = args
+                    .get("max_matches")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50) as usize;
+                let from_tail = args
+                    .get("from_tail")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let max_download_mb = args
+                    .get("max_download_mb")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(64);
+                let res = oa_log::search_log(
+                    &client,
+                    &eid,
+                    &target_path,
+                    kw,
+                    context_lines,
+                    max_matches,
+                    from_tail,
+                    max_download_mb * 1024 * 1024,
+                )
+                .map_err(|e| e.to_string())?;
+                serde_json::to_value(res).map_err(|e| e.to_string())?
+            } else {
+                let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(200) as usize;
+                let max_kb = args.get("max_kb").and_then(Value::as_u64).unwrap_or(256);
+                let res = oa_log::tail_log(&client, &eid, &target_path, lines, max_kb * 1024)
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(res).map_err(|e| e.to_string())?
+            };
+            val["env"] = Value::String(ename);
+            val["mode"] = Value::String(effective_mode.to_string());
+            if let Some(arch) = auto_archives {
+                val["resolved_from_date"] = Value::String(date.unwrap_or("").to_string());
+                val["matched_archives_count"] = Value::from(arch.len());
+            }
+            Ok(val)
+        })(),
+        "e9_log_probe" => (|| {
+            let (_eid, ename, client) = registry.resolve_live_e9_for_log(env_id)?;
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少必填参数 path".to_string())?;
+            let date = args.get("date").and_then(Value::as_str);
+            let (base_info, archives) =
+                oa_log::probe_log_with_date(&client, path, date).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "env": ename,
+                "base": base_info,
+                "date": date,
+                "found_archives": archives,
+            }))
+        })(),
+        "e9_log_tail" => (|| {
+            let (eid, ename, client) = registry.resolve_live_e9_for_log(env_id)?;
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少必填参数 path".to_string())?;
+            let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(200) as usize;
+            let max_kb = args.get("max_kb").and_then(Value::as_u64).unwrap_or(256);
+            let res = oa_log::tail_log(&client, &eid, path, lines, max_kb * 1024)
+                .map_err(|e| e.to_string())?;
+            let mut val = serde_json::to_value(res).map_err(|e| e.to_string())?;
+            val["env"] = Value::String(ename);
+            Ok(val)
+        })(),
+        "e9_log_search" => (|| {
+            let (eid, ename, client) = registry.resolve_live_e9_for_log(env_id)?;
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少必填参数 path".to_string())?;
+            let keyword = args
+                .get("keyword")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "缺少必填参数 keyword".to_string())?;
+            let context_lines = args
+                .get("context_lines")
+                .and_then(Value::as_u64)
+                .unwrap_or(3) as usize;
+            let max_matches = args
+                .get("max_matches")
+                .and_then(Value::as_u64)
+                .unwrap_or(50) as usize;
+            let from_tail = args
+                .get("from_tail")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let max_download_mb = args
+                .get("max_download_mb")
+                .and_then(Value::as_u64)
+                .unwrap_or(64);
+            let res = oa_log::search_log(
+                &client,
+                &eid,
+                path,
+                keyword,
+                context_lines,
+                max_matches,
+                from_tail,
+                max_download_mb * 1024 * 1024,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut val = serde_json::to_value(res).map_err(|e| e.to_string())?;
+            val["env"] = Value::String(ename);
             Ok(val)
         })(),
         other => Err(format!("未知工具：{other}")),

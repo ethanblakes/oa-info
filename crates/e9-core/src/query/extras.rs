@@ -1095,3 +1095,139 @@ pub fn get_cube_record_detail(
     }
     Ok(mask_value(&out))
 }
+
+/// 按流程名称关键词解析唯一的 `workflow_id`（精确匹配优先；多条命中时返回候选列表错误）。
+pub fn resolve_workflow_id_by_name(client: &OaClient, workflow_name: &str) -> Result<String> {
+    let kw = workflow_name.trim();
+    if kw.is_empty() {
+        return Err(E9Error::MissingParam("workflow_name".to_string()));
+    }
+    let item = find("wf.path.list")
+        .ok_or_else(|| E9Error::Config("未找到内置查询 wf.path.list".to_string()))?;
+    let filters = vec![("workflowName".to_string(), kw.to_string())];
+    let req = ExecuteRequest {
+        item,
+        filters: &filters,
+        page: 1,
+        page_size: Some(20),
+        data_key: None,
+    };
+    let outcome = execute(client, &req)?;
+    if outcome.rows.is_empty() {
+        return Err(E9Error::Config(format!("未找到名称包含「{kw}」的流程")));
+    }
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for r in &outcome.rows {
+        let id = r
+            .raw
+            .get("id")
+            .or_else(|| r.raw.get("workflowid"))
+            .or_else(|| r.raw.get("randomFieldId"))
+            .and_then(value_to_string_opt)
+            .unwrap_or_default();
+        let name = r
+            .raw
+            .get("workflowname")
+            .or_else(|| r.raw.get("workflownamespan"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if !id.is_empty() {
+            candidates.push((id, name));
+        }
+    }
+    if candidates.len() == 1 {
+        return Ok(candidates[0].0.clone());
+    }
+    let kw_lower = kw.to_lowercase();
+    if let Some((id, _)) = candidates
+        .iter()
+        .find(|(_, n)| n.to_lowercase() == kw_lower)
+    {
+        return Ok(id.clone());
+    }
+    let preview: Vec<String> = candidates
+        .iter()
+        .take(10)
+        .map(|(id, name)| format!("{name}(id={id})"))
+        .collect();
+    Err(E9Error::Config(format!(
+        "名称「{kw}」命中多个流程，请传入具体的 workflow_id：{}",
+        preview.join("、")
+    )))
+}
+
+/// 将可选的 `QueryOutcome` 转为紧凑 JSON 摘要（供组合全景工具使用）。
+fn outcome_summary_json(outcome: Option<QueryOutcome>) -> Value {
+    match outcome {
+        Some(o) => {
+            if !o.rows.is_empty() {
+                let rows: Vec<Value> = o
+                    .rows
+                    .iter()
+                    .map(|r| json!({ "cells": r.cells, "raw": r.raw }))
+                    .collect();
+                json!({
+                    "total": o.total.unwrap_or(rows.len() as u64),
+                    "columns": o.columns.iter().map(|c| json!({"key": c.key, "title": c.title})).collect::<Vec<_>>(),
+                    "rows": rows,
+                })
+            } else {
+                o.raw
+            }
+        }
+        None => Value::Null,
+    }
+}
+
+/// 建模模块全景概览：一步聚合模块基本信息、关联表单字段（主表+明细表）、全部布局列表与页面扩展/自定义按钮。
+pub fn cube_overview(
+    client: &OaClient,
+    mode_id: &str,
+    app_id: Option<&str>,
+) -> Result<Value> {
+    let mode_id = mode_id.trim();
+    if mode_id.is_empty() {
+        return Err(E9Error::MissingParam("mode_id".to_string()));
+    }
+    let app_id_str = app_id.map(str::trim).unwrap_or("");
+
+    let base_info = run_catalog_safe(
+        client,
+        "cube.mode.info",
+        &[("appid", app_id_str), ("modeid", mode_id)],
+    );
+    let form_id = base_info
+        .as_ref()
+        .and_then(|o| find_key_value(&o.raw, &["formId", "formid", "billid"]));
+    let mode_name = base_info
+        .as_ref()
+        .and_then(|o| find_key_value(&o.raw, &["modeName", "modename"]));
+
+    let form_fields = form_id.as_deref().and_then(|fid| {
+        run_catalog_safe(
+            client,
+            "wf.form.fields",
+            &[("formId", fid), ("isBill", "1")],
+        )
+    });
+
+    let layouts = run_catalog_safe(client, "cube.mode.layout", &[("modeid", mode_id)]);
+    let page_expends = run_catalog_safe(
+        client,
+        "cube.mode.pageexpend",
+        &[("modeid", mode_id), ("operation", "getList")],
+    );
+
+    Ok(mask_value(&json!({
+        "mode_id": mode_id,
+        "app_id": app_id_str,
+        "mode_name": mode_name,
+        "form_id": form_id,
+        "base_info": outcome_summary_json(base_info),
+        "form_fields": outcome_summary_json(form_fields),
+        "layouts": outcome_summary_json(layouts),
+        "page_expends": outcome_summary_json(page_expends),
+    })))
+}

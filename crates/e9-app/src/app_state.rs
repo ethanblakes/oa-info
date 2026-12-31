@@ -32,7 +32,7 @@ use gpui_kit::{div, Context, Entity, RenderImage, SharedString, Window};
 
 use crate::mcp::{
     short_conn_error, BusinessApprovalKind, ConnectionBackend, LiveConnection, McpRegistry,
-    McpServerInfo, SvnAuthSubmission, SvnAuthTicket,
+    McpServerInfo, RepoAuthKind, SvnAuthSubmission, SvnAuthTicket,
 };
 use crate::query_state::{QueryBackEntry, QueryView, QueryWorkbenchState};
 use crate::ui;
@@ -292,9 +292,10 @@ pub struct BusinessDataCallPromptState {
     pub params_preview: String,
 }
 
-/// SVN 账号密码验证弹窗状态（远程读取客户 SVN 源码认证失败时自动弹出）。
+/// SVN / Git HTTP(S) 账号密码验证弹窗状态（远程读取客户代码仓认证失败时自动弹出）。
 pub struct SvnAuthPromptState {
     pub ticket_id: u64,
+    pub kind: RepoAuthKind,
     pub customer_name: String,
     pub svn_url: String,
     pub username: Entity<InputState>,
@@ -405,6 +406,7 @@ impl RootView {
         let relogin = mcp_registry.relogin_coordinator();
         mcp_registry.set_secrets(Arc::clone(&secrets));
         mcp_registry.set_write_enabled(config.mcp_write_enabled);
+        mcp_registry.set_log_read_enabled(config.mcp_log_read_enabled);
         mcp_registry.set_business_data_permissions(config.business_data);
         mcp_registry.set_customers(config.customers.clone());
         mcp_registry.set_environments(config.environments.clone());
@@ -793,6 +795,16 @@ impl RootView {
         cx.notify();
     }
 
+    /// 切换 MCP 读取 E9 二开/系统日志权限（默认关闭）。
+    pub fn on_toggle_mcp_log_read(&mut self, cx: &mut Context<Self>) {
+        let next = !self.config.mcp_log_read_enabled;
+        self.config.mcp_log_read_enabled = next;
+        self.mcp_registry.set_log_read_enabled(next);
+        let cfg = self.config.clone();
+        self.persist_config(cfg, cx);
+        cx.notify();
+    }
+
     /// 打开「设置中心」一级视图（可指定初始分类）。
     pub fn on_open_settings(&mut self, tab: Option<SettingsTab>, cx: &mut Context<Self>) {
         if let Some(t) = tab {
@@ -976,14 +988,19 @@ impl RootView {
         let Some(ticket) = self.pending_svn_auth_ticket.take() else {
             return;
         };
-        let username = cx.new(|cx| InputState::new(window, cx).placeholder("SVN 账号"));
+        let (user_ph, pass_ph) = match ticket.kind {
+            RepoAuthKind::Git => ("Git 账号", "密码或 Personal Access Token"),
+            RepoAuthKind::Svn => ("SVN 账号", "SVN 密码"),
+        };
+        let username = cx.new(|cx| InputState::new(window, cx).placeholder(user_ph));
         let password = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("SVN 密码")
+                .placeholder(pass_ph)
         });
         self.svn_auth_prompt = Some(SvnAuthPromptState {
             ticket_id: ticket.id,
+            kind: ticket.kind,
             customer_name: ticket.customer_name,
             svn_url: ticket.svn_url,
             username,

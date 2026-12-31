@@ -124,6 +124,7 @@ fn render_mcp_and_security(root: &mut RootView, cx: &mut Context<RootView>) -> D
     let connected_count = root.connected_env_count();
     let copied = root.mcp_toast.is_some();
     let write_enabled = root.config.mcp_write_enabled;
+    let log_read_enabled = root.config.mcp_log_read_enabled;
     let perms = root.config.business_data;
     let any_bd = perms.any_enabled();
 
@@ -369,12 +370,77 @@ fn render_mcp_and_security(root: &mut RootView, cx: &mut Context<RootView>) -> D
         );
     }
 
+    // 2.5) E9 二开/系统日志读取权限卡片
+    let log_read_card = section_card(
+        "E9 二开与系统日志读取权限",
+        "单独控制 AI 智能体是否允许通过 MCP 探测、查看和检索 E9 服务器上的 /log/ 与 /weaver/ 日志文件（仅支持 E9，需系统管理员登录态）。",
+    )
+    .child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .p(px(12.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if log_read_enabled {
+                rgb(AMBER_BORDER)
+            } else {
+                rgb(BORDER_SUBTLE)
+            })
+            .bg(if log_read_enabled {
+                rgb(AMBER_SOFT)
+            } else {
+                rgb(SUB_SURFACE)
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(if log_read_enabled {
+                                rgb(AMBER_DARK)
+                            } else {
+                                rgb(TEXT_PRIMARY)
+                            })
+                            .child(if log_read_enabled {
+                                "已允许读取 E9 二开日志"
+                            } else {
+                                "已关闭（默认禁止读取日志）"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(if log_read_enabled {
+                                "AI 可调用 e9_log 读取与检索 /log/ 和 /weaver/ 日志（支持历史日期自动归档探测）；日志可能含接口报文等敏感信息，请按需开启。"
+                            } else {
+                                "当前禁止 AI 读取任何 E9 服务器日志文件；排查线上二开报错时可在此随时开启。"
+                            }),
+                    ),
+            )
+            .child(
+                Button::new("settings-toggle-mcp-log-read")
+                    .outline()
+                    .compact()
+                    .label(if log_read_enabled { "关闭日志读取" } else { "允许读取日志" })
+                    .on_click(cx.listener(|root, _, _, cx| root.on_toggle_mcp_log_read(cx))),
+            ),
+    );
+
     div()
         .flex()
         .flex_col()
         .gap(px(16.))
         .child(mcp_card)
         .child(bd_card)
+        .child(log_read_card)
         .child(write_card)
 }
 
