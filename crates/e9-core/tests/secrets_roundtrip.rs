@@ -96,3 +96,30 @@ fn probe_reports_persistence_flag() {
     store.delete(&id, SecretKind::Password).unwrap();
     println!("keyring backend persistent = {persistent}");
 }
+
+#[test]
+fn large_secret_chunked_roundtrip_survives_windows_limit() {
+    let _k = keyring_guard();
+    let secrets = test_secrets();
+    let id = unique_env_id("large_chunked");
+    // 构造 4096 字节（远超 Windows 凭据管理器 2560 字节上限）
+    let big: String = (0..128)
+        .map(|i| format!("cookie_{i:03}=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123;"))
+        .collect();
+    assert!(big.len() > 3500);
+
+    secrets.set(&id, SecretKind::Cookies, &big).unwrap();
+    assert_eq!(
+        secrets.get(&id, SecretKind::Cookies).unwrap().as_deref(),
+        Some(big.as_str())
+    );
+    // 覆盖为短值应自动清理多余分片并正确读回
+    secrets.set(&id, SecretKind::Cookies, "short").unwrap();
+    assert_eq!(
+        secrets.get(&id, SecretKind::Cookies).unwrap().as_deref(),
+        Some("short")
+    );
+    // 删除后读回 None
+    secrets.delete(&id, SecretKind::Cookies).unwrap();
+    assert!(secrets.get(&id, SecretKind::Cookies).unwrap().is_none());
+}

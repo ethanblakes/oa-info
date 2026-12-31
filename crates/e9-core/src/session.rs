@@ -12,7 +12,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::config::{Environment, SystemKind};
+use crate::captcha_ai;
+use crate::config::{CaptchaAiConfig, Environment, SystemKind};
 use crate::cookies::SessionJar;
 use crate::e10;
 use crate::error::{E9Error, Result};
@@ -75,6 +76,11 @@ pub enum StartupOutcome {
         /// 可展示的原因文案（服务器 msg 或固定提示）。
         reason: String,
     },
+    /// 验证码 AI 单次自动登录失败（已严格只尝试一次，绝不循环重试防锁号；UI 应弹通知并切回手动登录）。
+    AutoLoginCaptchaFailed {
+        /// 失败原因（识别失败或验证码/账号校验未通过）。
+        reason: String,
+    },
     /// 能力边界拒绝（USB Key/动态密码/非图片验证码/SM2/SSO/老版等）。
     Rejected(E9Error),
     /// 证书不受信任或指纹变更 → 走 TOFU/指纹对话框后重试。
@@ -97,6 +103,10 @@ impl std::fmt::Debug for StartupOutcome {
                 .finish_non_exhaustive(),
             Self::NeedManualLogin { reason } => f
                 .debug_struct("NeedManualLogin")
+                .field("reason", reason)
+                .finish(),
+            Self::AutoLoginCaptchaFailed { reason } => f
+                .debug_struct("AutoLoginCaptchaFailed")
                 .field("reason", reason)
                 .finish(),
             Self::Rejected(e) => f.debug_tuple("Rejected").field(e).finish(),
@@ -141,6 +151,20 @@ pub fn check_saved_session(env: &Environment, secrets: &SecretStore) -> Option<E
 pub fn startup_check(
     env: &Environment,
     secrets: &SecretStore,
+) -> (Option<EnvSession>, StartupOutcome) {
+    startup_check_with_captcha_ai(env, secrets, None)
+}
+
+/// B+C 启动检查（支持可选的验证码 AI 识图单次自动登录）。
+///
+/// 若遇图片验证码且传入了已启用的 `captcha_ai` 配置（非明文 HTTP 警告场景）：
+/// - 调用 AI 识别验证码并**严格只提交一次**登录（绝不循环重试，防锁号）；
+/// - 成功返回 [`StartupOutcome::AutoLoginOk`]；
+/// - 失败返回 [`StartupOutcome::AutoLoginCaptchaFailed`]，由桌面端发通知并回退手动登录。
+pub fn startup_check_with_captcha_ai(
+    env: &Environment,
+    secrets: &SecretStore,
+    captcha_ai_opt: Option<(&CaptchaAiConfig, &str)>,
 ) -> (Option<EnvSession>, StartupOutcome) {
     // 1. 钥匙串 Cookie → jar（无条目/读取失败按空会话处理；secrets 层内部已降级并告警）。
     let cookie_json = secrets.get(&env.id, SecretKind::Cookies).unwrap_or(None);
@@ -206,8 +230,73 @@ pub fn startup_check(
         }
     };
 
-    // 5. 有验证码：停在等待态；密码不落盘、不返回，UI 从钥匙串读取做内存预填。
+    // 5. 有验证码：若已开启验证码 AI 识图且非 HTTP 明文警告，则严格只尝试自动登录一次；
+    // 否则停在等待态，密码不落盘、不返回，UI 从钥匙串读取做内存预填。
     if let Some(captcha) = prepared.captcha {
+        if !prepared.plaintext_warning {
+            if let Some((ai_cfg, api_key)) = captcha_ai_opt {
+                if ai_cfg.enabled
+                    && !ai_cfg.base_url.trim().is_empty()
+                    && !ai_cfg.model.trim().is_empty()
+                    && !api_key.trim().is_empty()
+                {
+                    match captcha_ai::recognize_captcha(
+                        ai_cfg,
+                        api_key,
+                        &captcha.bytes,
+                        &captcha.mime,
+                    ) {
+                        Ok(code) if !code.trim().is_empty() => {
+                            match session.engine.submit(&env.login_id, &password, code.trim()) {
+                                Ok(account) => {
+                                    persist_cookies(secrets, &session);
+                                    session.account = Some(account.clone());
+                                    return (Some(session), StartupOutcome::AutoLoginOk(account));
+                                }
+                                Err(E9Error::TlsUntrusted | E9Error::FingerprintChanged) => {
+                                    return (Some(session), StartupOutcome::TlsPrompt);
+                                }
+                                Err(E9Error::Reject(r)) => {
+                                    return (
+                                        Some(session),
+                                        StartupOutcome::Rejected(E9Error::Reject(r)),
+                                    );
+                                }
+                                Err(e) => {
+                                    return (
+                                        Some(session),
+                                        StartupOutcome::AutoLoginCaptchaFailed {
+                                            reason: format!(
+                                                "验证码自动登录失败（{e}），请手动输入验证码登录"
+                                            ),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            return (
+                                Some(session),
+                                StartupOutcome::AutoLoginCaptchaFailed {
+                                    reason: "验证码 AI 识别结果为空，请手动输入验证码登录"
+                                        .to_string(),
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            return (
+                                Some(session),
+                                StartupOutcome::AutoLoginCaptchaFailed {
+                                    reason: format!(
+                                        "验证码 AI 识别失败（{e}），请手动输入验证码登录"
+                                    ),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
         return (
             Some(session),
             StartupOutcome::NeedCaptcha {

@@ -1608,17 +1608,17 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "e9_get_node_actions",
-            "description": "精准查询某个流程节点挂载的「节点前附加操作（pre）」与「节点后附加操作（post）」真实清单（含 operateName、actionId、isUse/enabled、kind=action|field_assign），直接区分节点前和节点后，无冗余 conditioninfo 噪声。若需某个 Action 的 Java 类名与参数，再调用 e9_query(query_id=\"wf.node.action.form\", params={\"actionid\":\"<actionId>\",\"from\":\"wf\"})。",
+            "description": "精准查询某个流程节点挂载的「节点前附加操作（pre）」与「节点后附加操作（post）」真实清单（含 operateName、actionId、isUse/enabled、kind=action|field_assign），无冗余 conditioninfo 噪声。支持传入 node_id=\"-3\" 或 \"delete\" 查询流程「删除节点附加操作」（ispreoperator=0）。若需某个 Action 的 Java 类名与参数，再调用 e9_query(query_id=\"wf.node.action.form\", params={\"actionid\":\"<actionId>\",\"from\":\"wf\"})。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "env_id": { "type": "string", "description": "可选。目标环境 ID 或名称。" },
                     "workflow_id": { "type": "string", "description": "必填。流程 ID。" },
-                    "node_id": { "type": "string", "description": "必填。节点 ID。" },
+                    "node_id": { "type": "string", "description": "必填。节点 ID；传 \"-3\" 或 \"delete\" 表示流程删除节点附加操作。" },
                     "timing": {
                         "type": "string",
                         "enum": ["both", "pre", "post"],
-                        "description": "可选。both=同时查前/后（默认），pre=仅节点前，post=仅节点后。"
+                        "description": "可选。both=同时查前/后（默认），pre=仅节点前，post=仅节点后（删除节点 -3 固定为 post）。"
                     }
                 },
                 "required": ["workflow_id", "node_id"]
@@ -1822,16 +1822,16 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "e9_attach_node_action",
-            "description": "【写入】将已注册的自定义 Action（或其他接口动作）挂载到指定泛微 E9 流程节点的前/后附加操作（对应 doAddAction）。",
+            "description": "【写入】将已注册的自定义 Action（或其他接口动作）挂载到指定泛微 E9 流程节点的前/后附加操作（对应 doAddAction）。支持传入 node_id=\"-3\" 或 \"delete\"（timing=\"post\"）挂载到流程「删除节点附加操作」。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "env_id": { "type": "string", "description": "可选。目标 E9 环境 ID 或名称。" },
                     "workflow_id": { "type": "string", "description": "必填。流程 ID。" },
-                    "node_id": { "type": "string", "description": "必填。节点 ID。" },
+                    "node_id": { "type": "string", "description": "必填。节点 ID；传 \"-3\" 或 \"delete\" 表示挂载到流程删除节点附加操作。" },
                     "action_id": { "type": "string", "description": "必填。已注册的 Action 标识（如 Dgfk01CheckAction）。" },
                     "action_name": { "type": "string", "description": "可选。挂载显示名，默认同 action_id。" },
-                    "timing": { "type": "string", "enum": ["pre", "post"], "description": "可选。pre=节点前，post=节点后（默认 post）。" },
+                    "timing": { "type": "string", "enum": ["pre", "post"], "description": "可选。pre=节点前，post=节点后（默认 post；删除节点 -3 需为 post）。" },
                     "is_used": { "type": "boolean", "description": "可选。挂载后是否立即启用，默认 true。" },
                     "interface_type": { "type": "string", "description": "可选。接口类型：3=自定义接口(默认)、1=DML、2=WebService、4=ESB。" }
                 },
@@ -1840,7 +1840,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "e9_toggle_node_action",
-            "description": "【写入】启用或禁用泛微 E9 流程节点上已挂载的指定 Action（先读取该节点完整附加操作列表，仅修改目标项的启用状态再全量提交 editOperate，不影响其他附加操作）。",
+            "description": "【写入】启用或禁用泛微 E9 流程节点上已挂载的指定 Action（先读取该节点完整附加操作列表，仅修改目标项的启用状态再全量提交 editOperate，不影响其他附加操作）。支持传入 node_id=\"-3\" 或 \"delete\"（timing=\"post\"）启停流程「删除节点附加操作」。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2337,14 +2337,16 @@ fn call_tool(name: &str, args: &Value, registry: &McpRegistry) -> (bool, String)
                 .get("workflow_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "缺少必填参数 workflow_id".to_string())?;
-            let node_id = args
+            let raw_node_id = args
                 .get("node_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "缺少必填参数 node_id".to_string())?;
-            let timing = args
-                .get("timing")
-                .and_then(Value::as_str)
-                .unwrap_or("both");
+            let node_id = normalize_e9_node_id(raw_node_id);
+            let timing = if node_id == "-3" {
+                "post"
+            } else {
+                args.get("timing").and_then(Value::as_str).unwrap_or("both")
+            };
             match timing {
                 "pre" => registry
                     .run_with_relogin(&conn, |client| {
@@ -2821,16 +2823,21 @@ fn call_tool(name: &str, args: &Value, registry: &McpRegistry) -> (bool, String)
                 .get("workflow_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "缺少必填参数 workflow_id".to_string())?;
-            let node_id = args
+            let raw_node_id = args
                 .get("node_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "缺少必填参数 node_id".to_string())?;
+            let node_id = normalize_e9_node_id(raw_node_id);
             let action_id = args
                 .get("action_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "缺少必填参数 action_id".to_string())?;
             let action_name = args.get("action_name").and_then(Value::as_str);
-            let is_pre = args.get("timing").and_then(Value::as_str) == Some("pre");
+            let is_pre = if node_id == "-3" {
+                false
+            } else {
+                args.get("timing").and_then(Value::as_str) == Some("pre")
+            };
             let is_used = args.get("is_used").and_then(Value::as_bool).unwrap_or(true);
             let iface_type = args.get("interface_type").and_then(Value::as_str);
             tracing::info!(env_id = %conn.env_id, wf_id, node_id, action_id, is_pre, "MCP 执行挂载节点 Action");
@@ -2856,14 +2863,19 @@ fn call_tool(name: &str, args: &Value, registry: &McpRegistry) -> (bool, String)
                 .get("workflow_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "缺少必填参数 workflow_id".to_string())?;
-            let node_id = args
+            let raw_node_id = args
                 .get("node_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "缺少必填参数 node_id".to_string())?;
-            let is_pre = match args.get("timing").and_then(Value::as_str) {
-                Some("pre") => true,
-                Some("post") => false,
-                _ => return Err("缺少必填参数 timing（请传 \"pre\" 或 \"post\"）".to_string()),
+            let node_id = normalize_e9_node_id(raw_node_id);
+            let is_pre = if node_id == "-3" {
+                false
+            } else {
+                match args.get("timing").and_then(Value::as_str) {
+                    Some("pre") => true,
+                    Some("post") => false,
+                    _ => return Err("缺少必填参数 timing（请传 \"pre\" 或 \"post\"）".to_string()),
+                }
             };
             let target = args
                 .get("target")
@@ -3629,6 +3641,19 @@ fn call_tool(name: &str, args: &Value, registry: &McpRegistry) -> (bool, String)
             serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()),
         ),
         Err(msg) => (true, msg),
+    }
+}
+
+fn normalize_e9_node_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("delete")
+        || trimmed == "删除"
+        || trimmed == "删除节点"
+        || trimmed == "流程删除"
+    {
+        "-3"
+    } else {
+        trimmed
     }
 }
 

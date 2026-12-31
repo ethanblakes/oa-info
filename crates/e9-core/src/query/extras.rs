@@ -456,7 +456,12 @@ pub fn workflow_overview(
         }
     }
 
-    // 4. 流程级附加操作概览（Action 外部接口条件）与流程图 XML / 节点编辑列表
+    // 4. 流程删除节点（node_id="-3"，ispreoperator=0）附加操作 + 流程级附加操作概览与流程图 XML
+    let delete_actions = if include_node_actions {
+        get_node_addin_actions(client, workflow_id, "-3", false).ok()
+    } else {
+        None
+    };
     let action_set = run_catalog_safe(client, "wf.node.action.cond", &[("workflowId", workflow_id)]);
     let workflow_xml = run_catalog_safe(client, "wf.path.xml", &[("workflowId", workflow_id)]);
     let edit_nodes = run_catalog_safe(client, "wf.node.edit.list", &[("workflowId", workflow_id)]);
@@ -473,10 +478,11 @@ pub fn workflow_overview(
         })),
         "nodes_count": nodes_json.len(),
         "nodes": nodes_json,
+        "delete_actions": delete_actions.unwrap_or(Value::Null),
         "edit_nodes": edit_nodes.map(|o| o.raw),
         "workflow_xml": workflow_xml.map(|o| o.raw),
         "action_set": action_set.map(|o| o.raw),
-        "hint": "nodes[].pre_actions 与 nodes[].post_actions 已直接区分节点前/节点后挂载的附加操作（含 actionId、operateName、enabled 与 field_assign/action 分类）。若需查看某 Action 的 Java 类名与参数，可调用 e9_query(query_id=\"wf.node.action.form\", params={\"actionid\":\"<actionId>\",\"from\":\"wf\"})。",
+        "hint": "nodes[].pre_actions 与 nodes[].post_actions 已区分节点前/节点后附加操作；delete_actions 为流程「删除节点（node_id=-3）」附加操作（挂载/启停时传 node_id=\"-3\" 或 \"delete\"、timing=\"post\"）。若需查看某 Action 的 Java 类名与参数，可调用 e9_query(query_id=\"wf.node.action.form\", params={\"actionid\":\"<actionId>\",\"from\":\"wf\"})。",
     }))
 }
 

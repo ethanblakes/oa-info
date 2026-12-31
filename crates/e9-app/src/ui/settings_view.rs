@@ -215,6 +215,8 @@ fn render_mcp_and_security(root: &mut RootView, cx: &mut Context<RootView>) -> D
                 div()
                     .flex()
                     .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
                     .gap(px(3.))
                     .child(
                         div()
@@ -242,11 +244,13 @@ fn render_mcp_and_security(root: &mut RootView, cx: &mut Context<RootView>) -> D
                     ),
             )
             .child(
-                Button::new("settings-toggle-mcp-write")
-                    .outline()
-                    .compact()
-                    .label(if write_enabled { "切回只读" } else { "开启写入" })
-                    .on_click(cx.listener(|root, _, _, cx| root.on_toggle_mcp_write(cx))),
+                div().flex_shrink_0().child(
+                    Button::new("settings-toggle-mcp-write")
+                        .outline()
+                        .compact()
+                        .label(if write_enabled { "切回只读" } else { "开启写入" })
+                        .on_click(cx.listener(|root, _, _, cx| root.on_toggle_mcp_write(cx))),
+                ),
             ),
     );
 
@@ -399,6 +403,8 @@ fn render_mcp_and_security(root: &mut RootView, cx: &mut Context<RootView>) -> D
                 div()
                     .flex()
                     .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
                     .gap(px(3.))
                     .child(
                         div()
@@ -426,11 +432,13 @@ fn render_mcp_and_security(root: &mut RootView, cx: &mut Context<RootView>) -> D
                     ),
             )
             .child(
-                Button::new("settings-toggle-mcp-log-read")
-                    .outline()
-                    .compact()
-                    .label(if log_read_enabled { "关闭日志读取" } else { "允许读取日志" })
-                    .on_click(cx.listener(|root, _, _, cx| root.on_toggle_mcp_log_read(cx))),
+                div().flex_shrink_0().child(
+                    Button::new("settings-toggle-mcp-log-read")
+                        .outline()
+                        .compact()
+                        .label(if log_read_enabled { "关闭日志读取" } else { "允许读取日志" })
+                        .on_click(cx.listener(|root, _, _, cx| root.on_toggle_mcp_log_read(cx))),
+                ),
             ),
     );
 

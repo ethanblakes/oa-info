@@ -364,6 +364,8 @@ pub struct RootView {
     pub captcha_ai_editor: Option<CaptchaAiEditorState>,
     /// 验证码 AI 识别代数（防旧图回调覆盖新验证码）。
     captcha_ai_gen: u64,
+    /// 本次运行中已尝试过验证码 AI 自动登录且失败的环境 ID（严格只尝试一次，防循环重试锁号）。
+    captcha_auto_failed_envs: HashSet<String>,
     /// 业务数据权限管理弹窗是否打开。
     pub business_data_manager_open: bool,
     /// 设置中心当前选中的左侧分类。
@@ -440,6 +442,7 @@ impl RootView {
             update_dialog: None,
             captcha_ai_editor: None,
             captcha_ai_gen: 0,
+            captcha_auto_failed_envs: HashSet::new(),
             business_data_manager_open: false,
             settings_tab: SettingsTab::McpAndSecurity,
             business_data_consent: None,
@@ -489,49 +492,92 @@ impl RootView {
             .filter(|e| active_id.as_deref() != Some(e.id.as_str()))
             .cloned()
             .collect();
+        let captcha_ai_cfg = self.config.captcha_ai.clone();
         for env in others {
             let env_id = env.id.clone();
+            let env_name = env.name.clone();
             if self.busy_envs.contains(&env_id) {
                 continue;
             }
             self.busy_envs.insert(env_id.clone());
             let secrets = Arc::clone(&self.secrets);
+            let ai_cfg = captcha_ai_cfg.clone();
+            let allow_captcha_auto = !self.captcha_auto_failed_envs.contains(&env_id);
             cx.spawn(async move |this, cx| {
-                let probed = cx
+                let (probed, captcha_fail_reason): (Option<EnvSession>, Option<String>) = cx
                     .background_executor()
                     .spawn(async move {
                         if env.system_kind == SystemKind::E10 {
-                            let cookie_json = secrets
+                            let Some(cookie_json) = secrets
                                 .get(&env.id, SecretKind::Cookies)
                                 .ok()
-                                .flatten()?;
-                            let jar = SessionJar::import_json(&cookie_json).ok()?;
+                                .flatten()
+                            else {
+                                return (None, None);
+                            };
+                            let Ok(jar) = SessionJar::import_json(&cookie_json) else {
+                                return (None, None);
+                            };
                             let trust = env
                                 .trusted_fingerprint
                                 .as_deref()
                                 .and_then(parse_fingerprint)
                                 .map(TrustMode::Pinned)
                                 .unwrap_or(TrustMode::Strict);
-                            let client = OaClient::new(&env, jar, trust).ok()?;
-                            e9_core::e10::verify_session(&client).ok()?;
-                            Some(EnvSession {
-                                env_id: env.id.clone(),
-                                engine: LoginEngine::new(client),
-                                account: Some(e9_core::Account {
-                                    userid: String::new(),
-                                    username: env.login_id.clone(),
-                                    deptname: "E10".to_string(),
+                            let Ok(client) = OaClient::new(&env, jar, trust) else {
+                                return (None, None);
+                            };
+                            if e9_core::e10::verify_session(&client).is_err() {
+                                return (None, None);
+                            }
+                            (
+                                Some(EnvSession {
+                                    env_id: env.id.clone(),
+                                    engine: LoginEngine::new(client),
+                                    account: Some(e9_core::Account {
+                                        userid: String::new(),
+                                        username: env.login_id.clone(),
+                                        deptname: "E10".to_string(),
+                                    }),
+                                    busy: false,
                                 }),
-                                busy: false,
-                            })
+                                None,
+                            )
                         } else {
-                            session::check_saved_session(&env, &secrets)
+                            let ai_key = if allow_captcha_auto && ai_cfg.enabled {
+                                secrets
+                                    .get(AI_KEYRING_ENV_ID, SecretKind::AiApiKey)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            let ai_opt = if allow_captcha_auto
+                                && ai_cfg.enabled
+                                && !ai_key.trim().is_empty()
+                            {
+                                Some((&ai_cfg, ai_key.as_str()))
+                            } else {
+                                None
+                            };
+                            let (sess, outcome) =
+                                session::startup_check_with_captcha_ai(&env, &secrets, ai_opt);
+                            match outcome {
+                                StartupOutcome::SessionValid(_)
+                                | StartupOutcome::AutoLoginOk(_) => (sess, None),
+                                StartupOutcome::AutoLoginCaptchaFailed { reason } => {
+                                    (None, Some(reason))
+                                }
+                                _ => (None, None),
+                            }
                         }
                     })
                     .await;
                 let _ = this.update(cx, |view, cx| {
                     view.busy_envs.remove(&env_id);
                     if let Some(valid_session) = probed {
+                        view.captcha_auto_failed_envs.remove(&env_id);
                         // 仅在该环境尚未被用户手动操作登录时写入
                         if !view.is_env_connected(&env_id) {
                             let is_e10 = view
@@ -543,6 +589,12 @@ impl RootView {
                                 view.refresh_e10_tenants(env_id.clone(), cx);
                             }
                         }
+                    } else if let Some(reason) = captcha_fail_reason {
+                        view.captcha_auto_failed_envs.insert(env_id.clone());
+                        crate::tray::notify(
+                            "OA 自动登录失败",
+                            &format!("「{env_name}」{reason}"),
+                        );
                     }
                     cx.notify();
                 });
@@ -2220,13 +2272,30 @@ impl RootView {
         let secrets = Arc::clone(&self.secrets);
         let env_for_work = env.clone();
         let env_id = env.id.clone();
+        let ai_cfg = self.config.captcha_ai.clone();
+        let allow_captcha_auto = !self.captcha_auto_failed_envs.contains(&env_id);
         self.run_env_core(
             &env_id,
             cx,
             move |old_session| {
                 // 旧会话作废：startup_check 按最新配置重建引擎与 jar。
                 drop(old_session);
-                let (session, outcome) = session::startup_check(&env_for_work, &secrets);
+                let ai_key = if allow_captcha_auto && ai_cfg.enabled {
+                    secrets
+                        .get(AI_KEYRING_ENV_ID, SecretKind::AiApiKey)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let ai_opt = if allow_captcha_auto && ai_cfg.enabled && !ai_key.trim().is_empty() {
+                    Some((&ai_cfg, ai_key.as_str()))
+                } else {
+                    None
+                };
+                let (session, outcome) =
+                    session::startup_check_with_captcha_ai(&env_for_work, &secrets, ai_opt);
                 // 密码预填只在内存流转（读自钥匙串，不回显不落盘）。
                 let password = secrets
                     .get(&env_for_work.id, SecretKind::Password)
@@ -2268,8 +2337,15 @@ impl RootView {
         match outcome {
             StartupOutcome::SessionValid(_) | StartupOutcome::AutoLoginOk(_) => {
                 // core 已把 account 写入会话并持久化 Cookie，同步到 MCP 连接注册表。
+                self.captcha_auto_failed_envs.remove(&env.id);
                 self.sync_mcp_env(&env.id);
                 self.mode = Mode::Main;
+            }
+            StartupOutcome::AutoLoginCaptchaFailed { reason } => {
+                // 严格只尝试过一次自动登录：登记熔断、发系统通知并留给用户手动登录。
+                self.captcha_auto_failed_envs.insert(env.id.clone());
+                self.login_form.error = Some(reason.clone().into());
+                crate::tray::notify("OA 自动登录失败", &format!("「{}」{reason}", env.name));
             }
             StartupOutcome::NeedCaptcha {
                 captcha,

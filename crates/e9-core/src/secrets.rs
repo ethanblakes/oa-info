@@ -21,6 +21,12 @@ const LEGACY_SERVICE: &str = "e9-info";
 const PROBE_USER: &str = "__probe__";
 /// 探针写入的固定哨兵值（非凭证）。
 const PROBE_VALUE: &str = "__probe_value__";
+/// 分片凭证清单前缀（绕过 Windows 凭据管理器单条 2560 字节 / ~1280 字符上限）。
+const CHUNK_MANIFEST_PREFIX: &str = "__oa_chunked__:v1:";
+/// 单个钥匙串分片最大字节数（UTF-16LE 下约 1800 字节，远低于 Windows 2560 字节硬上限）。
+const KEYRING_CHUNK_MAX_BYTES: usize = 900;
+/// 最多允许的分片数量（防止损坏清单造成过多钥匙串读写）。
+const KEYRING_MAX_CHUNKS: usize = 64;
 
 /// 凭证种类：每环境两条条目 + 全局 AI 识图 API Key + 客户 SVN 认证凭证。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,41 +127,37 @@ impl SecretStore {
 
     /// 读取凭证；无条目 → Ok(None)。钥匙串运行中失败 → 降级读内存，不崩溃。
     /// 若新服务名 `oa-info` 下无条目，则回退检查旧服务名 `e9-info` 并透明迁移。
+    /// 自动还原经分片存储的超长凭证（如多集群 Cookie）。
     pub fn get(&self, env_id: &str, kind: SecretKind) -> Result<Option<String>> {
         if self.backend == Backend::Keyring {
             let user = entry_user(env_id, kind);
-            match keyring::Entry::new(SERVICE, &user) {
-                Ok(entry) => match entry.get_password() {
-                    Ok(value) => return Ok(Some(value)),
+            match keyring_read_value(SERVICE, &user) {
+                Ok(Some(value)) => return Ok(Some(value)),
+                Ok(None) => {
                     // 新服务名无条目时，回退读取旧服务名 `e9-info` 并透明迁移。
-                    Err(keyring::Error::NoEntry) => {
-                        if let Ok(legacy_entry) = keyring::Entry::new(LEGACY_SERVICE, &user) {
-                            if let Ok(legacy_val) = legacy_entry.get_password() {
-                                let _ = entry.set_password(&legacy_val);
-                                return Ok(Some(legacy_val));
-                            }
-                        }
+                    if let Ok(Some(legacy_val)) = keyring_read_value(LEGACY_SERVICE, &user) {
+                        let _ = keyring_write_value(SERVICE, &user, &legacy_val);
+                        return Ok(Some(legacy_val));
                     }
-                    Err(_) => self.warn_degraded(),
-                },
-                Err(_) => self.warn_degraded(),
+                }
+                Err(()) => self.warn_degraded(),
             }
         }
         Ok(self.memory_lock().get(&(env_id.to_string(), kind)).cloned())
     }
 
-    /// 写入凭证。钥匙串运行中失败 → 该次降级写内存，不崩溃。
+    /// 写入凭证（超长值自动透明分片以绕过 Windows 凭据管理器 2560 字节硬上限）。
+    /// 钥匙串运行中失败 → 该次降级写内存，不崩溃。
     pub fn set(&self, env_id: &str, kind: SecretKind, value: &str) -> Result<()> {
         if self.backend == Backend::Keyring {
-            let result = keyring::Entry::new(SERVICE, &entry_user(env_id, kind))
-                .and_then(|entry| entry.set_password(value));
-            match result {
+            let user = entry_user(env_id, kind);
+            match keyring_write_value(SERVICE, &user, value) {
                 Ok(()) => {
                     // 钥匙串写入成功：清掉可能过期的内存降级副本。
                     self.memory_lock().remove(&(env_id.to_string(), kind));
                     return Ok(());
                 }
-                Err(_) => self.warn_degraded(),
+                Err(()) => self.warn_degraded(),
             }
         }
         self.memory_lock()
@@ -163,20 +165,15 @@ impl SecretStore {
         Ok(())
     }
 
-    /// 删除凭证；无条目视为成功。钥匙串运行中失败 → 仍清内存副本，不崩溃。
+    /// 删除凭证（含可能存在的分片条目）；无条目视为成功。钥匙串运行中失败 → 仍清内存副本，不崩溃。
     pub fn delete(&self, env_id: &str, kind: SecretKind) -> Result<()> {
         if self.backend == Backend::Keyring {
             let user = entry_user(env_id, kind);
-            let result = keyring::Entry::new(SERVICE, &user)
-                .and_then(|entry| entry.delete_credential());
-            match result {
-                Ok(()) | Err(keyring::Error::NoEntry) => {}
-                Err(_) => self.warn_degraded(),
+            if keyring_delete_value(SERVICE, &user).is_err() {
+                self.warn_degraded();
             }
             // 同步清理旧服务名 `e9-info` 下的残留条目。
-            if let Ok(legacy_entry) = keyring::Entry::new(LEGACY_SERVICE, &user) {
-                let _ = legacy_entry.delete_credential();
-            }
+            let _ = keyring_delete_value(LEGACY_SERVICE, &user);
         }
         self.memory_lock().remove(&(env_id.to_string(), kind));
         Ok(())
@@ -198,4 +195,103 @@ impl SecretStore {
 /// 钥匙串条目用户名："{env_id}:password" / "{env_id}:cookies"。
 fn entry_user(env_id: &str, kind: SecretKind) -> String {
     format!("{env_id}:{}", kind.suffix())
+}
+
+fn chunk_user(base_user: &str, idx: usize) -> String {
+    format!("{base_user}#c{idx}")
+}
+
+/// 按 UTF-8 字符边界把字符串切分为每片不超过 `max_bytes` 的分片列表。
+fn split_utf8_chunks(value: &str, max_bytes: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < value.len() {
+        let mut end = (start + max_bytes).min(value.len());
+        while end > start && !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            // 极端情况下单字符超限，取下一个字符边界
+            end = value[start..]
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| start + i)
+                .unwrap_or(value.len());
+        }
+        chunks.push(&value[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+fn cleanup_chunks_from(service: &str, base_user: &str, start_idx: usize) {
+    for idx in start_idx..KEYRING_MAX_CHUNKS {
+        let Ok(entry) = keyring::Entry::new(service, &chunk_user(base_user, idx)) else {
+            break;
+        };
+        match entry.delete_credential() {
+            Ok(()) => {}
+            Err(keyring::Error::NoEntry) => break,
+            Err(_) => break,
+        }
+    }
+}
+
+fn keyring_read_value(service: &str, user: &str) -> std::result::Result<Option<String>, ()> {
+    let entry = keyring::Entry::new(service, user).map_err(|_| ())?;
+    match entry.get_password() {
+        Ok(raw) => {
+            if let Some(count_str) = raw.strip_prefix(CHUNK_MANIFEST_PREFIX) {
+                let count = count_str
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0 && n <= KEYRING_MAX_CHUNKS)
+                    .ok_or(())?;
+                let mut merged = String::with_capacity(count * KEYRING_CHUNK_MAX_BYTES);
+                for idx in 0..count {
+                    let c_entry =
+                        keyring::Entry::new(service, &chunk_user(user, idx)).map_err(|_| ())?;
+                    let part = c_entry.get_password().map_err(|_| ())?;
+                    merged.push_str(&part);
+                }
+                Ok(Some(merged))
+            } else {
+                Ok(Some(raw))
+            }
+        }
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn keyring_write_value(service: &str, user: &str, value: &str) -> std::result::Result<(), ()> {
+    let entry = keyring::Entry::new(service, user).map_err(|_| ())?;
+    if value.len() <= KEYRING_CHUNK_MAX_BYTES {
+        entry.set_password(value).map_err(|_| ())?;
+        cleanup_chunks_from(service, user, 0);
+        return Ok(());
+    }
+    let chunks = split_utf8_chunks(value, KEYRING_CHUNK_MAX_BYTES);
+    if chunks.len() > KEYRING_MAX_CHUNKS {
+        return Err(());
+    }
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let c_entry = keyring::Entry::new(service, &chunk_user(user, idx)).map_err(|_| ())?;
+        c_entry.set_password(chunk).map_err(|_| ())?;
+    }
+    let manifest = format!("{CHUNK_MANIFEST_PREFIX}{}", chunks.len());
+    entry.set_password(&manifest).map_err(|_| ())?;
+    cleanup_chunks_from(service, user, chunks.len());
+    Ok(())
+}
+
+fn keyring_delete_value(service: &str, user: &str) -> std::result::Result<(), ()> {
+    let entry = keyring::Entry::new(service, user).map_err(|_| ())?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => {}
+        Err(_) => return Err(()),
+    }
+    cleanup_chunks_from(service, user, 0);
+    Ok(())
 }

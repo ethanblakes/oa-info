@@ -143,3 +143,31 @@ fn runtime_set_cookie_flows_through_reqwest_and_roundtrips() {
         "恢复的会话 Cookie 必须随请求发送"
     );
 }
+
+#[test]
+fn large_cluster_cookie_jar_compresses_and_roundtrips() {
+    let jar = SessionJar::new();
+    for i in 0..15 {
+        set_cookie(
+            &jar,
+            "https://cluster.example.com/",
+            &format!("cluster_cookie_{i}=VAL_{i:04}_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789; Path=/; HttpOnly"),
+        );
+    }
+    let exported = jar.export_json();
+    assert!(
+        exported.starts_with("gz:"),
+        "大体积 Cookie 集合应自动启用 gzip 压缩"
+    );
+    assert!(
+        exported.len() < 1200,
+        "压缩后应显著小于 Windows 凭据上限，实际 {} 字节",
+        exported.len()
+    );
+    let restored = SessionJar::import_json(&exported).unwrap();
+    let u = url::Url::parse("https://cluster.example.com/api/test").unwrap();
+    let header = restored.cookies(&u).expect("恢复后应包含全部集群 Cookie");
+    let s = header.to_str().unwrap();
+    assert!(s.contains("cluster_cookie_0=VAL_0000_"));
+    assert!(s.contains("cluster_cookie_14=VAL_0014_"));
+}
