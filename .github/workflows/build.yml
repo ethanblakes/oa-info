@@ -159,10 +159,10 @@ jobs:
               --generate-notes
           fi
 
-  # 第二梯队：Apple Silicon (macos-14) + Thin LTO 构建 arm64 + x86_64（大幅降低内存与耗时，编完首个立即清盘防爆盘）
+  # 第二梯队：Apple Silicon (macos-15) + Thin LTO 构建 arm64 + x86_64（大幅降低内存与耗时，编完首个立即清盘防爆盘）
   build-macos:
     name: macos (arm64 + x86_64)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 90
     env:
       # macOS CI 使用 Thin LTO + 4 并行代码生成单元：内存占用降 60%+，速度翻倍，彻底规避 Fat LTO OOM/超时
@@ -180,7 +180,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-14-thin
+          key: macos-15-thin
 
       - name: Build & package macOS ARM64 (release)
         run: |
